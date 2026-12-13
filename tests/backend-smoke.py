@@ -64,10 +64,12 @@ def check(process, frame_dir):
         )[4:])
 
     wait(lambda line: line == "READY 1")
+    send("FRAME-CREDIT 1")
     send("VISIBLE 1")
     send("SIZE 1 519 331 1")
     send("FOCUS 1")
-    wait(lambda line: line.startswith("FRAME ") and line.endswith(" 1 519 331"))
+    first_frame = wait(lambda line: line.startswith("FRAME ") and line.endswith(" 1 519 331"))
+    sequence = int(first_frame.split()[1])
     assert (frame_dir / "frame-1.argb").stat().st_size == 519 * 331 * 4
 
     envelope = json.loads(wait(lambda line: line.startswith("RPC "))[4:])
@@ -81,6 +83,12 @@ def check(process, frame_dir):
     wait(lambda line: line == "COUNTER=1")
     send(f"KEY {0x70052} {0x00100000304} ")
     wait(lambda line: line == "COUNTER=2")
+    send(f"FRAME-ACK {sequence + 100}")
+    rpc({"type": "request", "id": 203, "method": "counter/get", "params": None})
+    assert reply(203)["value"] == 2
+    assert sum(line.startswith("FRAME ") for line in lines) == 1
+    send(f"FRAME-ACK {sequence}")
+    wait(lambda line: line.startswith("FRAME ") and int(line.split()[1]) > sequence)
     send("VISIBLE 0")
     send("VISIBLE 1")
     send("SIZE 2 1038 662 2")

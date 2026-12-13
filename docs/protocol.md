@@ -11,6 +11,12 @@ The pipe carries UTF-8 lines. The host emits `READY 1` and
 `CLICK`, `SCROLL`, `KEY` and `FOCUS`. Control events travel independently of
 frame replacement. On EOF the Engine shuts down.
 
+Emacs may send `FRAME-CREDIT 1` before the first viewport request. The
+runner then publishes one frame at a time and keeps only the newest pending
+frame while Emacs handles it. Emacs sends `FRAME-ACK sequence` after accepting
+or dropping a frame. A visibility or viewport change releases the old credit.
+Older runners ignore these optional commands.
+
 `SCROLL x y dx dy` uses physical pixels and accepts fractional deltas.
 `KEY physical logical character` sends a synthesized down/up pair from an
 Emacs command event. `FOCUS 1` and `FOCUS 0` track the selected window.

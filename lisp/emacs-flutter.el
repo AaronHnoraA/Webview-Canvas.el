@@ -164,12 +164,15 @@ TIMEOUT is in seconds and defaults to five."
   (cond
    ((equal line "READY 1")
     (setf (emacs-flutter-session-ready session) t)
+    (emacs-flutter--send session "FRAME-CREDIT 1")
     (emacs-flutter--queue-reconcile))
    ((string-prefix-p "RPC " line)
     (emacs-flutter--receive-rpc session (substring line 4)))
    ((string-match "\\`FRAME \\([0-9]+\\) \\([0-9]+\\) \\([0-9]+\\) \\([0-9]+\\)\\'" line)
-    (apply #'emacs-flutter--present session
-           (mapcar (lambda (group) (string-to-number (match-string group line))) '(1 2 3 4))))))
+    (let ((frame (mapcar (lambda (group) (string-to-number (match-string group line))) '(1 2 3 4))))
+      (unwind-protect
+          (apply #'emacs-flutter--present session frame)
+        (emacs-flutter--send session (format "FRAME-ACK %d" (car frame))))))))
 
 (defun emacs-flutter--process-filter (process output)
   (when-let* ((session (process-get process 'emacs-flutter-session))
@@ -371,7 +374,8 @@ exit.  It can keep the buffer by returning non-nil."
           (with-current-buffer buffer
             (emacs-flutter-mode)
             (setq emacs-flutter--session session))
-          (let ((process (make-process :name "emacs-flutter" :noquery t :connection-type 'pipe
+          (let* ((default-directory directory)
+                 (process (make-process :name "emacs-flutter" :noquery t :connection-type 'pipe
                                        :coding 'utf-8-unix
                                        :command (list runner assets icu directory)
                                        :filter #'emacs-flutter--process-filter

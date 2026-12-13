@@ -23,8 +23,10 @@ struct host {
   CFRunLoopSourceRef redraw;
   const char *directory;
   unsigned int seen;
+  unsigned int awaiting;
   char line[262144];
   size_t used;
+  bool frame_credit;
   bool discard_line;
   bool success;
 };
@@ -136,8 +138,13 @@ static void stop(struct host *host, bool success) {
 
 static void render_ready(void *data) {
   struct host *host = data;
-  if (!publish(host->directory, &host->seen))
+  if (host->awaiting) return;
+  const unsigned int previous = host->seen;
+  if (!publish(host->directory, &host->seen)) {
     stop(host, false);
+  } else if (host->frame_credit && host->seen != previous) {
+    host->awaiting = host->seen;
+  }
 }
 
 static bool send_message(FlutterEngine engine, const char *channel, const char *body) {
@@ -221,10 +228,29 @@ static bool command(struct host *host) {
   unsigned long long physical, logical;
   if (strncmp(host->line, "RPC ", 4) == 0)
     return send_message(host->engine, rpc_channel, host->line + 4);
-  if (sscanf(host->line, "VISIBLE %d", &show) == 1)
+  if (sscanf(host->line, "FRAME-CREDIT %d", &show) == 1) {
+    host->frame_credit = show != 0;
+    if (!host->frame_credit) {
+      host->awaiting = 0;
+      CFRunLoopSourceSignal(host->redraw);
+    }
+    return true;
+  }
+  if (sscanf(host->line, "FRAME-ACK %u", &next) == 1) {
+    if (next == host->awaiting) {
+      host->awaiting = 0;
+      CFRunLoopSourceSignal(host->redraw);
+    }
+    return true;
+  }
+  if (sscanf(host->line, "VISIBLE %d", &show) == 1) {
+    if (visible != (show != 0)) host->awaiting = 0;
     return set_visible(host->engine, show != 0);
-  if (sscanf(host->line, "SIZE %u %zu %zu %lf", &next, &w, &h, &a) == 4)
+  }
+  if (sscanf(host->line, "SIZE %u %zu %zu %lf", &next, &w, &h, &a) == 4) {
+    if (next > generation) host->awaiting = 0;
     return resize(host->engine, next, w, h, a);
+  }
   if (sscanf(host->line, "FOCUS %d", &show) == 1) {
     const FlutterViewFocusEvent focus = {
       .struct_size = sizeof(FlutterViewFocusEvent), .view_id = 0,
