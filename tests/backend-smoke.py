@@ -66,6 +66,7 @@ def check(process, frame_dir):
     wait(lambda line: line == "READY 1")
     send("VISIBLE 1")
     send("SIZE 1 519 331 1")
+    send("FOCUS 1")
     wait(lambda line: line.startswith("FRAME ") and line.endswith(" 1 519 331"))
     assert (frame_dir / "frame-1.argb").stat().st_size == 519 * 331 * 4
 
@@ -78,13 +79,15 @@ def check(process, frame_dir):
 
     send("CLICK 259 202")
     wait(lambda line: line == "COUNTER=1")
+    send(f"KEY {0x70052} {0x00100000304} ")
+    wait(lambda line: line == "COUNTER=2")
     send("VISIBLE 0")
     send("VISIBLE 1")
     send("SIZE 2 1038 662 2")
     wait(lambda line: line.startswith("FRAME ") and line.endswith(" 2 1038 662"))
     assert (frame_dir / "frame-2.argb").stat().st_size == 1038 * 662 * 4
     rpc({"type": "request", "id": 201, "method": "counter/get", "params": None})
-    assert reply(201)["value"] == 1
+    assert reply(201)["value"] == 2
     rpc({"type": "request", "id": 202, "method": "not_registered", "params": None})
     assert reply(202)["code"] == "method_not_found"
     print("Flutter host frame, Retina viewport, input, visibility and bidirectional RPC passed.")

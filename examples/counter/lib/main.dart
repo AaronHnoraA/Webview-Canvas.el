@@ -1,4 +1,5 @@
 import 'package:emacs_host/emacs_host.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 void main() => runApp(const Counter());
@@ -16,6 +17,7 @@ class CounterState extends State<Counter> {
   @override
   void initState() {
     super.initState();
+    HardwareKeyboard.instance.addHandler(handleKey);
     host = EmacsHost(methods: {'counter/get': (_) => count});
     host.call('demo/echo', 'Flutter 你好').then((value) {
       debugPrint('HOST_ECHO=$value');
@@ -24,8 +26,24 @@ class CounterState extends State<Counter> {
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(handleKey);
     host.close();
     super.dispose();
+  }
+
+  void increment() {
+    setState(() {
+      count++;
+      debugPrint('COUNTER=$count');
+    });
+  }
+
+  bool handleKey(KeyEvent event) {
+    if (event is! KeyDownEvent || event.logicalKey != LogicalKeyboardKey.arrowUp) {
+      return false;
+    }
+    increment();
+    return true;
   }
 
   @override
@@ -49,10 +67,7 @@ class CounterState extends State<Counter> {
                   button: true,
                   child: GestureDetector(
                     behavior: HitTestBehavior.opaque,
-                    onTap: () => setState(() {
-                      count++;
-                      debugPrint('COUNTER=$count');
-                    }),
+                    onTap: increment,
                     child: Container(
                       width: 168,
                       height: 48,

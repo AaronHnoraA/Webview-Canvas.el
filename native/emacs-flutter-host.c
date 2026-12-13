@@ -194,10 +194,13 @@ static bool scroll(FlutterEngine engine, int x, int y, double dx, double dy) {
 
 static bool key(FlutterEngine engine, uint64_t physical, uint64_t logical, const char *character) {
   const double timestamp = FlutterEngineGetCurrentTime() / 1000.0;
+  // Emacs sends a complete keystroke. It has no matching native raw-key
+  // event, so dispatch the translated down/up pair directly.
   FlutterKeyEvent event = {
     .struct_size = sizeof(FlutterKeyEvent), .timestamp = timestamp,
     .physical = physical, .logical = logical,
     .device_type = kFlutterKeyEventDeviceTypeKeyboard, .type = kFlutterKeyEventTypeDown,
+    .synthesized = true,
     .character = *character ? character : NULL,
   };
   if (FlutterEngineSendKeyEvent(engine, &event, NULL, NULL) != kSuccess)
@@ -222,6 +225,13 @@ static bool command(struct host *host) {
     return set_visible(host->engine, show != 0);
   if (sscanf(host->line, "SIZE %u %zu %zu %lf", &next, &w, &h, &a) == 4)
     return resize(host->engine, next, w, h, a);
+  if (sscanf(host->line, "FOCUS %d", &show) == 1) {
+    const FlutterViewFocusEvent focus = {
+      .struct_size = sizeof(FlutterViewFocusEvent), .view_id = 0,
+      .state = show ? kFocused : kUnfocused, .direction = kUndefined,
+    };
+    return FlutterEngineSendViewFocusEvent(host->engine, &focus) == kSuccess;
+  }
   if (!visible) return true;
   if (sscanf(host->line, "CLICK %d %d", &x, &y) == 2 &&
       x >= 0 && (size_t)x < width && y >= 0 && (size_t)y < height)

@@ -9,7 +9,15 @@ Native Canvas, and the pinned Flutter 3.50.3 debug Embedder.
 
 ## Try the Counter
 
-Build the Counter bundle with the matching [Flutter SDK](https://docs.flutter.dev/install/archive).
+Download and unpack the `flutter-canvas-counter-macos-arm64` artifact from a
+successful [Counter bundle run](https://github.com/AaronHnoraA/Flutter-Canvas.el/actions/workflows/counter.yml). Open the
+unpacked bundle in a graphical Emacs build with Native Canvas.
+
+```sh
+emacs -Q -l /path/to/counter/counter.el -f emacs-flutter-demo
+```
+
+To build from source, use the matching [Flutter SDK](https://docs.flutter.dev/install/archive).
 The build uses Google's prebuilt Engine and compiles the small host.
 
 ```sh
@@ -40,6 +48,15 @@ In Dart, use the [Emacs host library](dart/emacs_host) as a path dependency.
 `EmacsHost.call('demo/echo', 'hello')` calls an explicitly registered Elisp
 capability. Emacs can call registered Dart methods using
 `emacs-flutter-request`.
+
+Use `:display-function` to place the buffer in a host-managed window or child
+frame. Enable `emacs-flutter-keyboard-mode` in the buffer to pass common
+letters, digits and navigation keys to Flutter. `C-c C-k` closes the buffer.
+
+Apps can add `emacs-flutter-editor-methods` to their capability table for
+clipboard access and `editor/read`. The latter opens an Emacs minibuffer and
+returns the committed text using the active Emacs input method. Use
+`emacs-flutter-deferred` for host actions that need to prompt the user.
 
 ## Development
 

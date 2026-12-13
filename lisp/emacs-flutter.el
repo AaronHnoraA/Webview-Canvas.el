@@ -7,6 +7,7 @@
 (require 'json)
 (require 'subr-x)
 (require 'emacs-flutter-canvas)
+(require 'emacs-flutter-input)
 
 (defconst emacs-flutter--max-message 262139)
 (defvar emacs-flutter--sessions nil)
@@ -14,8 +15,8 @@
 (defvar-local emacs-flutter--session nil)
 
 (cl-defstruct (emacs-flutter-session (:constructor emacs-flutter--make-session))
-  buffer process directory window geometry visible ready closed
-  methods pending (next-id 0) (generation 0) (sequence 0) (displayed 0))
+  buffer process directory window geometry visible focused ready closed
+  methods pending (incoming (make-hash-table)) (next-id 0) (generation 0) (sequence 0) (displayed 0))
 
 (defun emacs-flutter--send (session message)
   (let ((process (emacs-flutter-session-process session)))
@@ -73,19 +74,50 @@ TIMEOUT is in seconds and defaults to five."
                                       (emacs-flutter--error "transport" (error-message-string err)))))
     id))
 
+(cl-defstruct (emacs-flutter--deferred (:constructor emacs-flutter-deferred (run)))
+  run)
+
+(cl-defstruct (emacs-flutter--failure (:constructor emacs-flutter--failure (fields)))
+  fields)
+
+(defun emacs-flutter--call-handler (handler session params)
+  (condition-case err
+      (funcall handler session params)
+    (quit (emacs-flutter--failure (emacs-flutter--error "cancelled" "The Emacs action was cancelled")))
+    (error (emacs-flutter--failure (emacs-flutter--error "handler_error" (error-message-string err))))))
+
+(defun emacs-flutter--reply (session id value)
+  (emacs-flutter--send-rpc
+   session
+   (if (emacs-flutter--failure-p value)
+       (append (list :type "error" :id id) (emacs-flutter--failure-fields value))
+     (list :type "result" :id id :value value))))
+
 (defun emacs-flutter--answer (session id method params)
   (let* ((methods (emacs-flutter-session-methods session))
+         (incoming (emacs-flutter-session-incoming session))
          (handler (alist-get method methods nil nil #'equal))
-         (response
-          (condition-case err
-              (cond
-               ((equal method "host/hello")
-                (list :type "result" :value
-                      (list :version 1 :capabilities (vconcat (mapcar #'car methods)))))
-               (handler (list :type "result" :value (funcall handler session params)))
-               (t (list :type "error" :code "method_not_found" :message "Unknown Emacs capability")))
-            (error (list :type "error" :code "handler_error" :message (error-message-string err))))))
-    (emacs-flutter--send-rpc session (append (list :id id) response))))
+         (value (cond
+                 ((equal method "host/hello")
+                  (list :version 1 :capabilities (vconcat (mapcar #'car methods))))
+                 (handler (emacs-flutter--call-handler handler session params))
+                 (t (emacs-flutter--failure
+                     (emacs-flutter--error "method_not_found" "Unknown Emacs capability"))))))
+    (if (emacs-flutter--deferred-p value)
+        (when (not (gethash id incoming))
+          (puthash id t incoming)
+          (run-at-time
+           0 nil
+           (lambda ()
+             (when (and (gethash id incoming)
+                        (not (emacs-flutter-session-closed session)))
+               (let ((result (emacs-flutter--call-handler
+                              (lambda (_session _params) (funcall (emacs-flutter--deferred-run value)))
+                              session nil)))
+                 (when (gethash id incoming)
+                   (remhash id incoming)
+                   (emacs-flutter--reply session id result)))))))
+      (emacs-flutter--reply session id value))))
 
 (defun emacs-flutter--receive-rpc (session encoded)
   (let ((message (condition-case nil
@@ -99,6 +131,7 @@ TIMEOUT is in seconds and defaults to five."
           ("request"
            (when (stringp (plist-get message :method))
              (emacs-flutter--answer session id (plist-get message :method) (plist-get message :params))))
+          ("cancel" (remhash id (emacs-flutter-session-incoming session)))
           ("result" (emacs-flutter--complete session id (plist-get message :value) nil))
           ("error"
            (emacs-flutter--complete session id nil (emacs-flutter--error
@@ -169,9 +202,10 @@ TIMEOUT is in seconds and defaults to five."
 (defun emacs-flutter--reconcile-session (session)
   (let* ((buffer (emacs-flutter-session-buffer session))
          (windows (get-buffer-window-list buffer nil 'visible))
-         (window (if (memq (emacs-flutter-session-window session) windows)
-                     (emacs-flutter-session-window session)
-                   (car windows))))
+         (window (cond ((memq (selected-window) windows) (selected-window))
+                       ((memq (emacs-flutter-session-window session) windows)
+                        (emacs-flutter-session-window session))
+                       (t (car windows)))))
     (setf (emacs-flutter-session-window session) window)
     (unless (eq (not (null window)) (emacs-flutter-session-visible session))
       (setf (emacs-flutter-session-visible session) (not (null window))
@@ -184,7 +218,12 @@ TIMEOUT is in seconds and defaults to five."
           (setf (emacs-flutter-session-geometry session) geometry)
           (emacs-flutter--send session (apply #'format "SIZE %d %d %d %.4f"
                                              (cl-incf (emacs-flutter-session-generation session))
-                                             geometry)))))))
+                                             geometry)))))
+    (let ((focused (and window (eq window (selected-window))
+                        (not (eq nil (frame-focus-state (window-frame window)))))))
+      (unless (eq focused (emacs-flutter-session-focused session))
+        (setf (emacs-flutter-session-focused session) focused)
+        (emacs-flutter--send session (if focused "FOCUS 1" "FOCUS 0"))))))
 
 (defun emacs-flutter--reconcile ()
   (setq emacs-flutter--reconcile-timer nil)
@@ -219,9 +258,12 @@ TIMEOUT is in seconds and defaults to five."
     (setq emacs-flutter--sessions (delq session emacs-flutter--sessions))
     (unless emacs-flutter--sessions
       (remove-hook 'window-state-change-functions #'emacs-flutter--queue-reconcile)
+      (remove-hook 'window-selection-change-functions #'emacs-flutter--queue-reconcile)
+      (remove-function after-focus-change-function #'emacs-flutter--queue-reconcile)
       (when emacs-flutter--reconcile-timer
         (cancel-timer emacs-flutter--reconcile-timer)
         (setq emacs-flutter--reconcile-timer nil)))
+    (clrhash (emacs-flutter-session-incoming session))
     (when-let* ((pending (emacs-flutter-session-pending session)))
       (dolist (id (hash-table-keys pending))
         (emacs-flutter--complete session id nil
@@ -277,15 +319,12 @@ nil or a single printable character as a string."
   (interactive "e")
   (when-let* ((xy (emacs-flutter--pointer-position event)) (session emacs-flutter--session)
               (ratio (nth 2 (emacs-flutter-session-geometry session))))
-    (let ((distance (* 48 ratio)))
-      (pcase-let ((`(,dx ,dy) (pcase (event-basic-type event)
-                               ('wheel-up (list 0 (- distance)))
-                               ('wheel-down (list 0 distance))
-                               ('wheel-left (list (- distance) 0))
-                               (_ (list distance 0)))))
-        (emacs-flutter--send session (format "SCROLL %d %d %.3f %.3f"
-                                           (round (* (car xy) ratio))
-                                           (round (* (cdr xy) ratio)) dx dy))))))
+    (let ((delta (emacs-flutter--scroll-deltas event)))
+      (emacs-flutter--send session (format "SCROLL %d %d %.3f %.3f"
+                                         (round (* (car xy) ratio))
+                                         (round (* (cdr xy) ratio))
+                                         (* (car delta) ratio)
+                                         (* (cdr delta) ratio))))))
 
 (defvar-keymap emacs-flutter-mode-map
   :parent emacs-flutter-canvas-mode-map
@@ -302,11 +341,12 @@ nil or a single printable character as a string."
   (add-hook 'change-major-mode-hook #'emacs-flutter--buffer-closed nil t)
   (add-hook 'window-size-change-functions #'emacs-flutter--queue-reconcile nil t))
 
-(cl-defun emacs-flutter-open (&key runner assets icu (name "*Flutter*") methods window)
+(cl-defun emacs-flutter-open (&key runner assets icu (name "*Flutter*") methods window display-function)
   "Open a Flutter app and return its session.
 RUNNER, ASSETS and ICU are paths to a matching host, debug asset directory
 and ICU data. METHODS is an alist of method names to functions of
-(SESSION PARAMS), returning a JSON-compatible value."
+(SESSION PARAMS), returning a JSON-compatible value or a deferred action.
+DISPLAY-FUNCTION, if supplied, receives the newly created buffer and displays it."
   (unless (and (file-executable-p runner) (file-readable-p icu)
                (file-readable-p (expand-file-name "kernel_blob.bin" assets)))
     (user-error "A matching Flutter runner, debug bundle and ICU data are required"))
@@ -328,7 +368,11 @@ and ICU data. METHODS is an alist of method names to functions of
             (setf (emacs-flutter-session-process session) process))
           (push session emacs-flutter--sessions)
           (add-hook 'window-state-change-functions #'emacs-flutter--queue-reconcile)
-          (if (window-live-p window) (set-window-buffer window buffer) (display-buffer buffer))
+          (add-hook 'window-selection-change-functions #'emacs-flutter--queue-reconcile)
+          (add-function :after after-focus-change-function #'emacs-flutter--queue-reconcile)
+          (cond (display-function (funcall display-function buffer))
+                ((window-live-p window) (set-window-buffer window buffer))
+                (t (display-buffer buffer)))
           (emacs-flutter--queue-reconcile)
           session)
       (error (emacs-flutter-close session) (signal (car err) (cdr err))))))

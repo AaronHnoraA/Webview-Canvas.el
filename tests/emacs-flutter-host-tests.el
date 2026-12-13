@@ -52,3 +52,43 @@
       (text-mode)
       (should (buffer-live-p (current-buffer)))
       (should (emacs-flutter-session-closed session)))))
+
+(require 'emacs-flutter-input)
+
+(ert-deftest emacs-flutter-preserves-subpixel-wheel-deltas ()
+  (should (equal (emacs-flutter--scroll-deltas '(wheel-down nil 1 nil (0.25 . -1.75)))
+                 '(-0.25 . 1.75)))
+  (should (equal (emacs-flutter--scroll-deltas '(wheel-up nil)) '(0 . -48))))
+
+(ert-deftest emacs-flutter-keys-map-to-stable-engine-identities ()
+  (should (equal (emacs-flutter--key-description ?a) '(#x70004 97 "a")))
+  (should (equal (emacs-flutter--key-description 'left) '(#x70050 #x00100000302)))
+  (should-not (emacs-flutter--key-description ?中)))
+
+(ert-deftest emacs-flutter-clipboard-capability-is-opt-in ()
+  (let ((kills nil))
+    (cl-letf (((symbol-function 'kill-new) (lambda (value) (push value kills))))
+      (should (equal "new" (emacs-flutter--write-clipboard nil "new")))
+      (should (equal '("new") kills)))))
+
+(ert-deftest emacs-flutter-can-cancel-an-action-before-it-prompts ()
+  (let* ((action nil)
+         (reply nil)
+         (ran nil)
+         (session (emacs-flutter--make-session
+                   :methods `(("edit" . ,(lambda (_ _) (emacs-flutter-deferred
+                                                        (lambda () (setq ran t) "我的输入"))))))))
+    (cl-letf (((symbol-function 'run-at-time)
+               (lambda (_delay _repeat callback) (setq action callback)))
+              ((symbol-function 'emacs-flutter--send-rpc)
+               (lambda (_session value) (setq reply value))))
+      (emacs-flutter--answer session 1 "edit" nil)
+      (should (null ran))
+      (emacs-flutter--receive-rpc session "{\"v\":1,\"type\":\"cancel\",\"id\":1}")
+      (funcall action)
+      (should (null ran))
+      (should (null reply))
+      (emacs-flutter--answer session 2 "edit" nil)
+      (funcall action)
+      (should ran)
+      (should (equal "我的输入" (plist-get reply :value))))))
