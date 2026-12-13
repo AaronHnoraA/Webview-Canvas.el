@@ -13,9 +13,11 @@
 static pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *frame, *snapshot;
 static size_t width, height;
+static double pixel_ratio;
 static unsigned int generation, frames;
 static bool ready, visible;
 static const char rpc_channel[] = "emacs-flutter/host.v1";
+static const char text_channel[] = "flutter/textinput";
 
 struct host {
   FlutterEngine engine;
@@ -27,6 +29,11 @@ struct host {
   char line[262144];
   size_t used;
   bool frame_credit;
+  bool rgba_frames;
+  bool pointer_down;
+  int pointer_button;
+  int pointer_x;
+  int pointer_y;
   bool discard_line;
   bool success;
 };
@@ -60,10 +67,12 @@ static bool resize(FlutterEngine engine, unsigned int next, size_t w, size_t h, 
   }
 
   pthread_mutex_lock(&guard);
+  const bool same_viewport = w == width && h == height && ratio == pixel_ratio;
   free(frame);
   frame = next_frame;
   width = w;
   height = h;
+  pixel_ratio = ratio;
   generation = next;
   ready = false;
   pthread_mutex_unlock(&guard);
@@ -74,7 +83,9 @@ static bool resize(FlutterEngine engine, unsigned int next, size_t w, size_t h, 
     .struct_size = sizeof(FlutterWindowMetricsEvent),
     .width = w, .height = h, .pixel_ratio = ratio,
   };
-  return FlutterEngineSendWindowMetricsEvent(engine, &metrics) == kSuccess;
+  if (FlutterEngineSendWindowMetricsEvent(engine, &metrics) != kSuccess)
+    return false;
+  return !same_viewport || FlutterEngineScheduleFrame(engine) == kSuccess;
 }
 
 static bool click(FlutterEngine engine, double x, double y) {
@@ -94,7 +105,7 @@ static bool click(FlutterEngine engine, double x, double y) {
   return FlutterEngineSendPointerEvent(engine, events, sizeof(events) / sizeof(events[0])) == kSuccess;
 }
 
-static bool publish(const char *directory, unsigned int *seen) {
+static bool publish(const char *directory, unsigned int *seen, bool rgba_frames) {
   pthread_mutex_lock(&guard);
   const unsigned int serial = frames;
   const bool changed = visible && ready && serial != *seen;
@@ -111,10 +122,12 @@ static bool publish(const char *directory, unsigned int *seen) {
 
   /* The software present callback supplies RGBA8888. Emacs expects
      native-endian ARGB32, which is BGRA in memory on the arm64 target. */
-  for (size_t i = 0; i < bytes; i += 4) {
-    const uint8_t red = pixels[i];
-    pixels[i] = pixels[i + 2];
-    pixels[i + 2] = red;
+  if (!rgba_frames) {
+    for (size_t i = 0; i < bytes; i += 4) {
+      const uint8_t red = pixels[i];
+      pixels[i] = pixels[i + 2];
+      pixels[i + 2] = red;
+    }
   }
 
   char staging[PATH_MAX], destination[PATH_MAX];
@@ -140,7 +153,7 @@ static void render_ready(void *data) {
   struct host *host = data;
   if (host->awaiting) return;
   const unsigned int previous = host->seen;
-  if (!publish(host->directory, &host->seen)) {
+  if (!publish(host->directory, &host->seen, host->rgba_frames)) {
     stop(host, false);
   } else if (host->frame_credit && host->seen != previous) {
     host->awaiting = host->seen;
@@ -159,19 +172,26 @@ static bool send_message(FlutterEngine engine, const char *channel, const char *
 
 static void receive_message(const FlutterPlatformMessage *message, void *data) {
   struct host *host = data;
-  if (strcmp(message->channel, rpc_channel) == 0 && message->message_size &&
-      message->message_size < sizeof(host->line) - 4 &&
+  const bool text_input = strcmp(message->channel, text_channel) == 0;
+  const char *prefix = text_input ? "TEXTINPUT " :
+                       strcmp(message->channel, rpc_channel) == 0 ? "RPC " : NULL;
+  if (prefix && message->message_size &&
+      message->message_size < sizeof(host->line) - strlen(prefix) &&
       !memchr(message->message, '\n', message->message_size) &&
       !memchr(message->message, '\0', message->message_size)) {
     flockfile(stdout);
-    fputs("RPC ", stdout);
+    fputs(prefix, stdout);
     fwrite(message->message, 1, message->message_size, stdout);
     fputc('\n', stdout);
     fflush(stdout);
     funlockfile(stdout);
   }
-  if (message->response_handle)
-    FlutterEngineSendPlatformMessageResponse(host->engine, message->response_handle, NULL, 0);
+  if (message->response_handle) {
+    const char *response = text_input ? "[null]" : NULL;
+    FlutterEngineSendPlatformMessageResponse(host->engine, message->response_handle,
+                                             (const uint8_t *)response,
+                                             response ? strlen(response) : 0);
+  }
 }
 
 static bool set_visible(FlutterEngine engine, bool show) {
@@ -185,49 +205,117 @@ static bool set_visible(FlutterEngine engine, bool show) {
                       show ? "AppLifecycleState.resumed" : "AppLifecycleState.hidden");
 }
 
+static bool pointer(struct host *host, const char *action, int button, int x, int y) {
+  FlutterPointerPhase phase;
+  const bool down = strcmp(action, "down") == 0;
+  const bool move = strcmp(action, "move") == 0;
+  if (down) {
+    if (button != kFlutterPointerButtonMousePrimary &&
+        button != kFlutterPointerButtonMouseSecondary && button != kFlutterPointerButtonMouseMiddle)
+      return true;
+    if (host->pointer_down && !pointer(host, "cancel", host->pointer_button, host->pointer_x, host->pointer_y))
+      return false;
+    phase = kDown;
+    host->pointer_button = button;
+  } else if (!host->pointer_down || button != host->pointer_button) {
+    return true;
+  } else if (move) {
+    phase = kMove;
+  } else {
+    phase = strcmp(action, "up") == 0 ? kUp : kCancel;
+  }
+  const size_t now = FlutterEngineGetCurrentTime() / 1000;
+  FlutterPointerEvent event = {
+    .struct_size = sizeof(FlutterPointerEvent), .timestamp = now,
+    .x = x, .y = y, .device_kind = kFlutterPointerDeviceKindMouse,
+  };
+  FlutterPointerEvent events[2];
+  size_t count = 0;
+  if (down) {
+    event.phase = kAdd;
+    events[count++] = event;
+  }
+  event.phase = phase;
+  event.timestamp += count;
+  event.buttons = down || move ? host->pointer_button : 0;
+  events[count++] = event;
+  if (!down && !move) {
+    event.phase = kRemove;
+    event.timestamp += 1;
+    events[count++] = event;
+  }
+  host->pointer_down = down || move;
+  host->pointer_x = x;
+  host->pointer_y = y;
+  return FlutterEngineSendPointerEvent(host->engine, events, count) == kSuccess;
+}
+
 static bool scroll(FlutterEngine engine, int x, int y, double dx, double dy) {
   const size_t timestamp = FlutterEngineGetCurrentTime() / 1000;
   FlutterPointerEvent events[] = {
     {.struct_size = sizeof(FlutterPointerEvent), .phase = kAdd, .timestamp = timestamp,
-     .device_kind = kFlutterPointerDeviceKindMouse, .x = x, .y = y},
+     .device_kind = kFlutterPointerDeviceKindMouse, .device = 1, .x = x, .y = y},
     {.struct_size = sizeof(FlutterPointerEvent), .phase = kHover, .timestamp = timestamp + 1,
-     .device_kind = kFlutterPointerDeviceKindMouse, .x = x, .y = y,
+     .device_kind = kFlutterPointerDeviceKindMouse, .device = 1, .x = x, .y = y,
      .signal_kind = kFlutterPointerSignalKindScroll, .scroll_delta_x = dx, .scroll_delta_y = dy},
     {.struct_size = sizeof(FlutterPointerEvent), .phase = kRemove, .timestamp = timestamp + 2,
-     .device_kind = kFlutterPointerDeviceKindMouse, .x = x, .y = y},
+     .device_kind = kFlutterPointerDeviceKindMouse, .device = 1, .x = x, .y = y},
   };
   return FlutterEngineSendPointerEvent(engine, events, sizeof(events) / sizeof(events[0])) == kSuccess;
 }
 
-static bool key(FlutterEngine engine, uint64_t physical, uint64_t logical, const char *character) {
-  const double timestamp = FlutterEngineGetCurrentTime() / 1000.0;
-  // Emacs sends a complete keystroke. It has no matching native raw-key
-  // event, so dispatch the translated down/up pair directly.
-  FlutterKeyEvent event = {
-    .struct_size = sizeof(FlutterKeyEvent), .timestamp = timestamp,
+static bool key_event(FlutterEngine engine, FlutterKeyEventType type, uint64_t physical,
+                      uint64_t logical, const char *character, double timestamp) {
+  const FlutterKeyEvent event = {
+    .struct_size = sizeof(FlutterKeyEvent), .timestamp = timestamp, .type = type,
     .physical = physical, .logical = logical,
-    .device_type = kFlutterKeyEventDeviceTypeKeyboard, .type = kFlutterKeyEventTypeDown,
-    .synthesized = true,
-    .character = *character ? character : NULL,
+    .device_type = kFlutterKeyEventDeviceTypeKeyboard, .synthesized = true,
+    .character = character,
   };
-  if (FlutterEngineSendKeyEvent(engine, &event, NULL, NULL) != kSuccess)
-    return false;
-  event.type = kFlutterKeyEventTypeUp;
-  event.timestamp = timestamp + 1;
-  event.character = NULL;
   return FlutterEngineSendKeyEvent(engine, &event, NULL, NULL) == kSuccess;
+}
+
+static bool key(FlutterEngine engine, uint64_t physical, uint64_t logical,
+                const char *character, unsigned modifiers) {
+  double time = FlutterEngineGetCurrentTime() / 1000.0;
+  const uint64_t keys[][2] = {
+    {0x700e0, 0x00200000100}, {0x700e1, 0x00200000102},
+    {0x700e2, 0x00200000104}, {0x700e3, 0x00200000106},
+  };
+  const size_t size = sizeof(keys) / sizeof(keys[0]);
+  // Emacs supplies whole keystrokes, so release each synthesized modifier.
+  for (size_t i = 0; i < size; ++i)
+    if ((modifiers & (1u << i)) &&
+        !key_event(engine, kFlutterKeyEventTypeDown, keys[i][0], keys[i][1], NULL, time++))
+      return false;
+  if (!key_event(engine, kFlutterKeyEventTypeDown, physical, logical,
+                 *character ? character : NULL, time++) ||
+      !key_event(engine, kFlutterKeyEventTypeUp, physical, logical, NULL, time++))
+    return false;
+  for (size_t i = size; i-- > 0;)
+    if ((modifiers & (1u << i)) &&
+        !key_event(engine, kFlutterKeyEventTypeUp, keys[i][0], keys[i][1], NULL, time++))
+      return false;
+  return true;
 }
 
 static bool command(struct host *host) {
   host->line[host->used] = 0;
   host->used = 0;
-  int x, y, show, offset = 0;
-  unsigned int next;
+  int x, y, show, button, offset = 0;
+  unsigned int next, modifiers;
   size_t w, h;
   double a, b;
   unsigned long long physical, logical;
+  char phase[9];
   if (strncmp(host->line, "RPC ", 4) == 0)
     return send_message(host->engine, rpc_channel, host->line + 4);
+  if (strncmp(host->line, "TEXTINPUT ", 10) == 0)
+    return send_message(host->engine, text_channel, host->line + 10);
+  if (strcmp(host->line, "PIXEL-FORMAT RGBA8") == 0 && !generation) {
+    host->rgba_frames = true;
+    return true;
+  }
   if (sscanf(host->line, "FRAME-CREDIT %d", &show) == 1) {
     host->frame_credit = show != 0;
     if (!host->frame_credit) {
@@ -244,14 +332,23 @@ static bool command(struct host *host) {
     return true;
   }
   if (sscanf(host->line, "VISIBLE %d", &show) == 1) {
+    if (!show && host->pointer_down &&
+        !pointer(host, "cancel", host->pointer_button, host->pointer_x, host->pointer_y))
+      return false;
     if (visible != (show != 0)) host->awaiting = 0;
     return set_visible(host->engine, show != 0);
   }
   if (sscanf(host->line, "SIZE %u %zu %zu %lf", &next, &w, &h, &a) == 4) {
+    if (next > generation && host->pointer_down &&
+        !pointer(host, "cancel", host->pointer_button, host->pointer_x, host->pointer_y))
+      return false;
     if (next > generation) host->awaiting = 0;
     return resize(host->engine, next, w, h, a);
   }
   if (sscanf(host->line, "FOCUS %d", &show) == 1) {
+    if (!show && host->pointer_down &&
+        !pointer(host, "cancel", host->pointer_button, host->pointer_x, host->pointer_y))
+      return false;
     const FlutterViewFocusEvent focus = {
       .struct_size = sizeof(FlutterViewFocusEvent), .view_id = 0,
       .state = show ? kFocused : kUnfocused, .direction = kUndefined,
@@ -259,13 +356,17 @@ static bool command(struct host *host) {
     return FlutterEngineSendViewFocusEvent(host->engine, &focus) == kSuccess;
   }
   if (!visible) return true;
+  if (sscanf(host->line, "POINTER %8s %d %d %d", phase, &button, &x, &y) == 4)
+    return pointer(host, phase, button, x, y);
   if (sscanf(host->line, "CLICK %d %d", &x, &y) == 2 &&
       x >= 0 && (size_t)x < width && y >= 0 && (size_t)y < height)
     return click(host->engine, x, y);
   if (sscanf(host->line, "SCROLL %d %d %lf %lf", &x, &y, &a, &b) == 4)
     return scroll(host->engine, x, y, a, b);
-  if (sscanf(host->line, "KEY %llu %llu %n", &physical, &logical, &offset) == 2)
-    return key(host->engine, physical, logical, host->line + offset);
+  if (sscanf(host->line, "KEY-MOD %u %llu %llu%n", &modifiers, &physical, &logical, &offset) == 3)
+    return key(host->engine, physical, logical, "", modifiers);
+  if (sscanf(host->line, "KEY %llu %llu%n", &physical, &logical, &offset) == 2)
+    return key(host->engine, physical, logical, host->line + offset + (host->line[offset] == ' '), 0);
   return true;
 }
 
@@ -339,6 +440,7 @@ int main(int argc, char **argv) {
     CFRunLoopAddSource(host.loop, host.redraw, kCFRunLoopDefaultMode);
     CFRunLoopAddSource(host.loop, input_source, kCFRunLoopDefaultMode);
     CFFileDescriptorEnableCallBacks(input, kCFFileDescriptorReadCallBack);
+    puts("CAPABILITIES RGBA8 POINTER TEXTINPUT KEY-MOD");
     puts("READY 1");
     fflush(stdout);
     CFRunLoopRun();

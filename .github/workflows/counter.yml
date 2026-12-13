@@ -25,6 +25,10 @@ jobs:
         run: |
           tools/build-counter "$RUNNER_TEMP/counter"
           python3 tests/backend-smoke.py "$RUNNER_TEMP/counter"
+      - name: Build a scaffolded app
+        run: |
+          tools/new-app host_example "$RUNNER_TEMP/host_example"
+          tools/build-assets "$RUNNER_TEMP/host_example" "$RUNNER_TEMP/host_example/assets"
       - name: Archive the relocatable bundle
         run: ditto -c -k --keepParent "$RUNNER_TEMP/counter" "$RUNNER_TEMP/flutter-canvas-counter-macos-arm64.zip"
       - uses: actions/upload-artifact@v4

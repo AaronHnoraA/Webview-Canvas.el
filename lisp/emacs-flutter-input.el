@@ -2,7 +2,7 @@
 
 (require 'cl-lib)
 
-(declare-function emacs-flutter-send-key "emacs-flutter" (session physical logical &optional character))
+(declare-function emacs-flutter-send-key "emacs-flutter" (session physical logical &optional character modifiers))
 (declare-function emacs-flutter-deferred "emacs-flutter" (function))
 (defvar emacs-flutter--session)
 
@@ -37,16 +37,26 @@
 (defun emacs-flutter--forward-key ()
   (interactive)
   (when-let* ((event (pcase last-command-event
-                      (13 'return) (9 'tab) (127 'backspace) (_ last-command-event)))
+                       (13 'return) (9 'tab) ((or 8 127) 'backspace)
+                       (_ (pcase (event-basic-type last-command-event)
+                            ('backtab 'tab)
+                            (key (if (characterp last-command-event) last-command-event key))))))
               (key (emacs-flutter--key-description event))
               (session emacs-flutter--session))
-    (apply #'emacs-flutter-send-key session key)))
+    (let* ((active (cond ((memq last-command-event '(8 9 13 127)) nil)
+                         ((eq last-command-event 'backtab) '(shift))
+                         (t (event-modifiers last-command-event))))
+           (modifiers (cl-loop for (modifier . bit) in '((control . 1) (shift . 2) (meta . 4) (super . 8))
+                               when (and (memq modifier active) (not (characterp event)))
+                               sum bit)))
+      (emacs-flutter-send-key session (car key) (cadr key) (nth 2 key) modifiers))))
 
 (defvar-keymap emacs-flutter-keyboard-mode-map
   "<remap> <self-insert-command>" #'emacs-flutter--forward-key
   "q" #'emacs-flutter--forward-key
   "RET" #'emacs-flutter--forward-key
   "TAB" #'emacs-flutter--forward-key
+  "<backtab>" #'emacs-flutter--forward-key
   "DEL" #'emacs-flutter--forward-key
   "<left>" #'emacs-flutter--forward-key
   "<right>" #'emacs-flutter--forward-key

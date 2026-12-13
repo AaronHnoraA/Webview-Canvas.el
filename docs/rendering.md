@@ -13,6 +13,10 @@
 | [ivi-homescreen](https://github.com/toyota-connected/ivi-homescreen/blob/v3.0/docs/specs/ARCHITECTURE.md) | 自定义 Flutter embedder 把 Engine、输出后端、宿主输入和平台通道接起来。参考其职责与生命周期，macOS 侧实现按本平台 API 验证。 |
 | [flt](https://github.com/jiahaog/flt) 与 [emacs-module-rs](https://ubolonton.github.io/emacs-module-rs/latest/canvas.html) | 参考预编译 Flutter Engine 的获取、绑定生成和 Rust 的 Canvas 借用约束。终端渲染的实测帧率只适用于 flt 的路径。 |
 | [Flutter macOS Embedder](https://api.flutter.dev/macos-embedder/_flutter_surface_8mm_source.html) | 官方宿主可以用 IOSurface 支撑 Metal 纹理。原生 compositor 有 backing store 创建与 present 回调，可参考其缓冲区和 GPU 同步设计。 |
+| [emacs-egui](https://github.com/nohzafk/emacs-egui#how-it-works) · [emacs-plinth](https://github.com/nohzafk/emacs-plinth#local-patches) | macOS 上由 Emacs redisplay 放置、裁剪和隐藏模块提供的 NSView。可比较 `FlutterViewController.view` 的挂载和焦点管理。它的 `native` xwidget 依赖 emacs-plinth 补丁，GPU 路径也可以独立使用预编译的 plinth 做对照。 |
+| [Emacs GFX 原生 provider 指南](https://emacs-gfx.github.io/native-providers/) | 比较无需修改 Emacs C 核心的原生视图容器。其 `native-container` 模式把窗口句柄交给拥有自己 swapchain 的运行时。先验证能否挂载 Flutter 的 AppKit 视图、正确裁剪以及反复释放。 |
+| [fluttmacs 架构](https://github.com/modeverv/fluttmacs/blob/master/ARCHITECTURE.md) | Flutter 在外层承载 GNU Emacs 的终端。借鉴可替换后端、能力报告、FakeEmacsBackend 和拟真的输入、resize、关闭测试。 |
+| [ob-flutterui](https://github.com/jwill/ob-flutterui) · [实现说明](https://jwill.dev/blog/2026/08/24/Display-Flutter-UI-in-emacs.html) | 用 Flutter golden test 从 Org 代码块生成静态图像。可复用测试手法，对照 Dart 测试渲染和 Canvas 输出的颜色、排版与裁剪。 |
 
 ## 已核对的接口
 

@@ -8,7 +8,7 @@ size and device pixel ratio. Both sides drop obsolete frames.
 
 The pipe carries UTF-8 lines. The host emits `READY 1` and
 `FRAME sequence generation width height`. Emacs sends `VISIBLE`, `SIZE`,
-`CLICK`, `SCROLL`, `KEY` and `FOCUS`. Control events travel independently of
+`CLICK`, `POINTER`, `SCROLL`, `KEY`, `KEY-MOD` and `FOCUS`. Control events travel independently of
 frame replacement. On EOF the Engine shuts down.
 
 Emacs may send `FRAME-CREDIT 1` before the first viewport request. The
@@ -17,9 +17,23 @@ frame while Emacs handles it. Emacs sends `FRAME-ACK sequence` after accepting
 or dropping a frame. A visibility or viewport change releases the old credit.
 Older runners ignore these optional commands.
 
+`CAPABILITIES` advertises optional features. After observing `RGBA8`, a
+protocol client can request the Engine's unconverted RGBA bytes using
+`PIXEL-FORMAT RGBA8` before the first `SIZE`. The EGFX host requests RGBA
+when available and accepts BGRA from older runners.
+
+`POINTER down|move|up|cancel button x y` uses physical pixel coordinates.
+Button values are 1 for primary, 2 for secondary, and 4 for middle. Drag
+ownership is released on focus loss, visibility changes, or resizing.
 `SCROLL x y dx dy` uses physical pixels and accepts fractional deltas.
 `KEY physical logical character` sends a synthesized down/up pair from an
-Emacs command event. `FOCUS 1` and `FOCUS 0` track the selected window.
+Emacs command event. `KEY-MOD mask physical logical` adds Control (1), Shift
+(2), Alt (4), or Command (8) for a modified keystroke. `FOCUS 1` and
+`FOCUS 0` track the selected window.
+
+`TEXTINPUT ` lines carry Flutter's JSON method codec on `flutter/textinput`.
+The active Flutter field receives committed edits and selections indexed in
+UTF-16. Emacs releases its field keymap when the client hides or closes.
 
 `RPC ` lines transport a JSON object on the Flutter platform channel
 `emacs-flutter/host.v1`. Each object has `v: 1`, a positive integer `id`,

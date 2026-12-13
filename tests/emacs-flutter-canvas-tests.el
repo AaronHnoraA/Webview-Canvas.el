@@ -21,18 +21,21 @@
             (should evil-local-mode)))
       (evil-mode (if previous 1 -1)))))
 
-(ert-deftest emacs-flutter-canvas-mounts-the-exact-image-it-refreshes ()
-  (let ((file (make-temp-file "flutter-canvas-test-" nil nil "12345678")))
-    (unwind-protect
-        (with-temp-buffer
-          (emacs-flutter-canvas-mode)
-          (emacs-flutter-canvas-present file 2 1)
-          (let ((image (get-text-property (point-min) 'display)))
-            (should (eq image emacs-flutter-canvas--image))
-            (emacs-flutter-canvas-present file 2 1)
-            (should (eq image emacs-flutter-canvas--image))
-            (emacs-flutter-canvas-present file 1 2)
-            (should-not (eq image emacs-flutter-canvas--image))
-            (should (eq emacs-flutter-canvas--image
-                        (get-text-property (point-min) 'display)))))
-      (delete-file file))))
+(ert-deftest emacs-flutter-egfx-reuses-the-retina-canvas-image ()
+  (skip-unless (locate-library "egfx"))
+  (require 'emacs-flutter-egfx)
+  (with-temp-buffer
+    (let ((canvas (egfx-canvas :in 'point :columns 1 :rows 1 :backend 'mock)))
+      (unwind-protect
+          (cl-letf (((symbol-function 'image-flush) (lambda (&rest _) nil)))
+            (emacs-flutter-egfx--fit-canvas-image canvas 512 320 0.5)
+            (let ((image emacs-flutter-canvas--image))
+              (should (eq image (egfx-surface-canvas-spec (egfx-canvas-surface canvas))))
+              (should (eq image (overlay-get (egfx-surface-owned-overlay (egfx-canvas-surface canvas)) 'display)))
+              (should (= (plist-get (cdr image) :scale) 0.5))
+              (emacs-flutter-egfx--fit-canvas-image canvas 512 320 0.5)
+              (should (eq image emacs-flutter-canvas--image))
+              (emacs-flutter-egfx--fit-canvas-image canvas 800 400 1.0)
+              (should-not (eq image emacs-flutter-canvas--image))
+              (should (= (plist-get (cdr emacs-flutter-canvas--image) :scale) 1.0))))
+        (egfx-close canvas)))))

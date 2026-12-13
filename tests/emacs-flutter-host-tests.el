@@ -53,6 +53,69 @@
       (should (buffer-live-p (current-buffer)))
       (should (emacs-flutter-session-closed session)))))
 
+(ert-deftest emacs-flutter-reconcile-disposes-of-a-killed-buffer ()
+  (let ((dead (generate-new-buffer " *Flutter stale window*")))
+    (with-temp-buffer
+      (let* ((stale (emacs-flutter--make-session :buffer dead :ready t))
+             (live (emacs-flutter--make-session :buffer (current-buffer) :ready t))
+             (emacs-flutter--sessions (list stale live))
+             updated)
+        (kill-buffer dead)
+        (cl-letf (((symbol-function 'emacs-flutter--reconcile-session)
+                   (lambda (session) (push session updated))))
+          (emacs-flutter--reconcile)
+          (should (equal updated (list live)))
+          (should (equal emacs-flutter--sessions (list live)))
+          (should (emacs-flutter-session-closed stale)))))))
+
+(ert-deftest emacs-flutter-hidden-window-releases-presentation-and-remounts ()
+  (skip-unless (locate-library "egfx"))
+  (require 'emacs-flutter-egfx)
+  (with-temp-buffer
+    (let* ((buffer (current-buffer))
+           (window (selected-window))
+           (session (emacs-flutter--make-session
+                     :buffer buffer :window window :visible t :focused t :generation 4))
+           windows messages closed)
+      (cl-letf (((symbol-function 'get-buffer-window-list) (lambda (&rest _) windows))
+                ((symbol-function 'emacs-flutter--send)
+                 (lambda (_ message) (push message messages)))
+                ((symbol-function 'emacs-flutter--geometry) (lambda (_) '(640 480 2.0)))
+                ((symbol-function 'emacs-flutter-egfx--close)
+                 (lambda () (push (current-buffer) closed))))
+        (emacs-flutter--reconcile-session session)
+        (emacs-flutter--reconcile-session session)
+        (should (equal closed (list buffer)))
+        (should (equal (reverse messages) '("VISIBLE 0" "FOCUS 0")))
+        (should-not (emacs-flutter-session-visible session))
+        (setq windows (list window))
+        (emacs-flutter--reconcile-session session)
+        (should (emacs-flutter-session-visible session))
+        (should (= (emacs-flutter-session-generation session) 5))
+        (should (member "SIZE 5 640 480 2.0000" messages))))))
+
+(ert-deftest emacs-flutter-process-filter-stops-when-a-handler-kills-its-buffer ()
+  (with-temp-buffer
+    (let* ((caller (current-buffer))
+           (buffer (generate-new-buffer " *Closing Flutter filter*"))
+           (session (emacs-flutter--make-session
+                     :buffer buffer :methods '(("close" . (lambda (session _) (emacs-flutter-close session))))))
+           (process (make-pipe-process :name "Flutter filter fixture" :noquery t)))
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer (setq-local emacs-flutter--session session))
+            (process-put process 'emacs-flutter-session session)
+            (emacs-flutter--process-filter process
+             (concat "RPC {\"v\":1,\"type\":\"request\",\"method\":\"close\",\"id\":1}\n"
+                     "TEXTINPUT {\"method\":\"TextInput.setClient\",\"args\":[4,{}]}\n"
+                     "TEXTINPUT {\"method\":\"TextInput.show\",\"args\":null}\n"))
+            (should-not (buffer-live-p buffer))
+            (should (eq (current-buffer) caller))
+            (should-not emacs-flutter-text-input-mode)
+            (should-not emacs-flutter--text-client))
+        (when (buffer-live-p buffer) (kill-buffer buffer))
+        (delete-process process)))))
+
 (require 'emacs-flutter-input)
 
 (ert-deftest emacs-flutter-preserves-subpixel-wheel-deltas ()
@@ -64,6 +127,19 @@
   (should (equal (emacs-flutter--key-description ?a) '(#x70004 97 "a")))
   (should (equal (emacs-flutter--key-description 'left) '(#x70050 #x00100000302)))
   (should-not (emacs-flutter--key-description ?中)))
+
+(ert-deftest emacs-flutter-raw-return-and-tab-are-ordinary-key-presses ()
+  (let ((emacs-flutter--session 'fixture)
+        events)
+    (cl-letf (((symbol-function 'emacs-flutter-send-key)
+               (lambda (_session physical logical _character modifiers)
+                 (push (list physical logical modifiers) events))))
+      (dolist (last-command-event '(13 9 S-left))
+        (emacs-flutter--forward-key))
+      (should (equal (nreverse events)
+                     '((#x70028 #x0010000000d 0)
+                       (#x7002b #x00100000009 0)
+                       (#x70050 #x00100000302 2)))))))
 
 (ert-deftest emacs-flutter-clipboard-capability-is-opt-in ()
   (let ((kills nil))
@@ -112,3 +188,28 @@
         (accept-process-output process 0.05))
       (should (= status 1))
       (should (buffer-live-p (emacs-flutter-session-buffer session))))))
+
+(ert-deftest emacs-flutter-text-replaces-a-utf16-selection-and-releases-keys ()
+  (with-temp-buffer
+    (emacs-flutter-mode)
+    (emacs-flutter--text-receive
+     "{\"method\":\"TextInput.setClient\",\"args\":[4,{\"readOnly\":false}]}")
+    (emacs-flutter--text-receive "{\"method\":\"TextInput.show\",\"args\":null}")
+    (should (eq (key-binding (kbd "a")) #'emacs-flutter--text-insert))
+    (emacs-flutter--text-receive
+     "{\"method\":\"TextInput.setEditingState\",\"args\":{\"text\":\"中🤔文\",\"selectionBase\":3,\"selectionExtent\":1}}")
+    (let (result)
+      (cl-letf (((symbol-function 'emacs-flutter--text-send)
+                 (lambda (_method arguments) (setq result arguments) t)))
+        (let ((last-command-event ?字)) (emacs-flutter--text-insert))
+        (should (= (aref result 0) 4))
+        (should (equal (plist-get (aref result 1) :text) "中字文"))
+        (should (= (plist-get (aref result 1) :selectionExtent) 2))
+        (let ((last-command-event 'S-left)) (emacs-flutter--text-move))
+        (should (= (plist-get (aref result 1) :selectionBase) 2))
+        (should (= (plist-get (aref result 1) :selectionExtent) 1))
+        (let ((last-command-event 127)) (emacs-flutter--text-delete))
+        (should (equal (plist-get (aref result 1) :text) "中文"))))
+    (emacs-flutter--text-receive "{\"method\":\"TextInput.clearClient\",\"args\":null}")
+    (should-not emacs-flutter-text-input-mode)
+    (should-not (eq (key-binding (kbd "a")) #'emacs-flutter--text-insert))))

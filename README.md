@@ -4,17 +4,19 @@ Flutter Canvas hosts ordinary Flutter widgets inside a GNU Emacs buffer.
 Flutter handles layout, rendering and widget state. Emacs manages windows
 and commands, with an asynchronous channel between Dart and Elisp.
 
-The current preview targets Apple Silicon macOS, graphical Emacs 32 with
-Native Canvas, and the pinned Flutter 3.50.3 debug Embedder.
+The current preview targets Apple Silicon macOS, graphical GNU Emacs 32 with
+[EGFX 0.2.1](https://github.com/emacs-gfx/egfx), and the pinned Flutter 3.50.3 debug
+Embedder. Flutter rasterizes the frame, and EGFX presents it through its native
+GPU canvas or the Emacs 32 Native Canvas fallback.
 
 ## Try the Counter
 
 Download and unpack the `flutter-canvas-counter-macos-arm64` artifact from a
-successful [Counter bundle run](https://github.com/AaronHnoraA/Flutter-Canvas.el/actions/workflows/counter.yml). Open the
-unpacked bundle in a graphical Emacs build with Native Canvas.
+successful [Counter bundle run](https://github.com/AaronHnoraA/Flutter-Canvas.el/actions/workflows/counter.yml).
+Install EGFX and open the unpacked bundle in graphical Emacs.
 
 ```sh
-emacs -Q -l /path/to/counter/counter.el -f emacs-flutter-demo
+emacs -Q -L /path/to/egfx -l /path/to/counter/counter.el -f emacs-flutter-demo
 ```
 
 To build from source, use the matching [Flutter SDK](https://docs.flutter.dev/install/archive).
@@ -22,7 +24,7 @@ The build uses Google's prebuilt Engine and compiles the small host.
 
 ```sh
 tools/build-counter "$PWD/dist/counter"
-emacs -Q -l "$PWD/dist/counter/counter.el" -f emacs-flutter-demo
+emacs -Q -L /path/to/egfx -l "$PWD/dist/counter/counter.el" -f emacs-flutter-demo
 ```
 
 In the Counter window, click **Increment** or press `SPC`. Resize the window
@@ -54,6 +56,26 @@ frame. Use `:exit-function` to offer a fallback if the Engine process exits.
 Enable `emacs-flutter-keyboard-mode` in the buffer to pass common
 letters, digits and navigation keys to Flutter. `C-c C-k` closes the buffer.
 
+With a current runner, a focused Flutter text field takes text input while
+Emacs keeps its global command keys. `C-y` pastes, `M-w` copies the field's
+selection, and `C-c C-e` edits the field in an Emacs minibuffer with the
+active input method.
+
+EGFX uses its native GPU backend when available and falls back to its
+`emacs-canvas` backend. The fallback requires EGFX's native module built with
+Emacs 32 Canvas headers. Check `(egfx-available-p 'emacs-canvas)` in graphical
+Emacs. Set `emacs-flutter-egfx-backend` to `emacs-canvas` to test the fallback.
+If the installed binary lacks Canvas support, build from a clean EGFX checkout
+with the header from the running Emacs. This builds only the EGFX module.
+
+```sh
+make -C /path/to/egfx/native PORTABLE=0 \
+  EMACS_INCLUDE=/Applications/Emacs.app/Contents/Resources/include
+```
+
+In a fresh Emacs process, set `egfx--native-module-file` to the resulting
+`/path/to/egfx/native/egfx-core.dylib` before loading EGFX.
+
 Apps can add `emacs-flutter-editor-methods` to their capability table for
 clipboard access and `editor/read`. The latter opens an Emacs minibuffer and
 returns the committed text using the active Emacs input method. Use
@@ -61,16 +83,21 @@ returns the committed text using the active Emacs input method. Use
 
 ## Development
 
+Start a new app with `tools/new-app my_app`. Build its Dart assets with
+`tools/build-assets my_app my_app/assets`. Load the generated Elisp entry
+point and call `M-x my-app-open` with a prebuilt host bundle. Building an
+app's assets reuses the host and Engine.
+
 Run the host tests with graphical-capable Emacs 32 installed.
 
 ```sh
-emacs -Q --batch -L lisp -l tests/emacs-flutter-canvas-tests.el \
+emacs -Q --batch -L /path/to/egfx -L lisp -l tests/emacs-flutter-canvas-tests.el \
   -l tests/emacs-flutter-host-tests.el -f ert-run-tests-batch-and-exit
 ```
 
-See the [protocol](docs/protocol.md) and [roadmap](docs/roadmap.md). System IME
-preedit, arbitrary Flutter plugins, and the native AppKit backend are future
-work.
+See the [protocol](docs/protocol.md), [benchmarks](docs/benchmarks.md), and
+[roadmap](docs/roadmap.md). Flutter text fields currently receive committed
+text. The Emacs minibuffer provides input method composition through `C-c C-e`.
 
 ## License
 

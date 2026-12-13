@@ -33,27 +33,6 @@
     (image-flush emacs-flutter-canvas--image t)
     (setq emacs-flutter-canvas--image nil)))
 
-(defun emacs-flutter-canvas-present (file width height &optional scale)
-  "Present native ARGB32 FILE of WIDTH by HEIGHT pixels in this buffer.
-FILE must contain a complete frame.  Reuse the displayed image across frames
-that share the same file, dimensions and SCALE."
-  (let ((previous (cdr emacs-flutter-canvas--image))
-        (scale (or scale 1.0)))
-    (unless (and (equal file (plist-get previous :file))
-                 (eq width (plist-get previous :data-width))
-                 (eq height (plist-get previous :data-height))
-                 (= scale (or (plist-get previous :scale) 0)))
-      (emacs-flutter-canvas--release)
-      (let ((inhibit-read-only t))
-        (erase-buffer)
-        (setq emacs-flutter-canvas--image
-              (list 'image :type 'canvas :id (gensym "flutter-canvas-")
-                    :file file :scale scale :data-width width :data-height height))
-        (insert (propertize " " 'display emacs-flutter-canvas--image))
-        (goto-char (point-min))
-        (set-buffer-modified-p nil))))
-  (canvas-refresh emacs-flutter-canvas--image t))
-
 ;;;###autoload
 (define-derived-mode emacs-flutter-canvas-mode special-mode "Flutter Canvas"
   "Display an interactive Canvas without text editing controls."

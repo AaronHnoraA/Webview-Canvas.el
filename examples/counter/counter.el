@@ -4,7 +4,8 @@
 (let ((load-path (append (list emacs-flutter-demo--root
                                (expand-file-name "../../lisp" emacs-flutter-demo--root))
                          load-path)))
-  (require 'emacs-flutter))
+  (require 'emacs-flutter)
+  (require 'emacs-flutter-egfx))
 
 (defun emacs-flutter-demo--increment ()
   (interactive)
@@ -16,8 +17,8 @@
 (defun emacs-flutter-demo ()
   "Open the Flutter Counter in a graphical Emacs window."
   (interactive)
-  (unless (and (display-graphic-p) (image-type-available-p 'canvas))
-    (user-error "Open the demo in a graphical Emacs with Canvas support"))
+  (unless (display-graphic-p)
+    (user-error "Open the demo in a graphical Emacs with EGFX installed"))
   (if-let* ((existing (get-buffer "*Flutter Canvas Counter*")))
       (pop-to-buffer existing)
     (let* ((root emacs-flutter-demo--root)

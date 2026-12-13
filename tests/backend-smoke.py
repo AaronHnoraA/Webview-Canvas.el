@@ -10,7 +10,7 @@ import tempfile
 import time
 
 
-def run(bundle):
+def run(bundle, rgba=False):
     with tempfile.TemporaryDirectory() as directory:
         frame_dir = Path(directory)
         icu = bundle / "FlutterEmbedder.framework/Resources/icudtl.dat"
@@ -19,7 +19,7 @@ def run(bundle):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         try:
-            check(process, frame_dir)
+            check(process, frame_dir, rgba)
             process.stdin.close()
             assert process.wait(timeout=5) == 0
         finally:
@@ -28,7 +28,7 @@ def run(bundle):
                 process.wait(timeout=5)
 
 
-def check(process, frame_dir):
+def check(process, frame_dir, rgba):
     pending = bytearray()
     lines = []
     selector = selectors.DefaultSelector()
@@ -41,10 +41,10 @@ def check(process, frame_dir):
     def rpc(envelope):
         send("RPC " + json.dumps({"v": 1, **envelope}, ensure_ascii=False))
 
-    def wait(predicate):
+    def wait(predicate, start=0):
         deadline = time.monotonic() + 7
         while time.monotonic() < deadline:
-            for line in lines:
+            for line in lines[start:]:
                 if predicate(line):
                     return line
             if selector.select(.1):
@@ -63,14 +63,22 @@ def check(process, frame_dir):
             lambda line: line.startswith("RPC ") and json.loads(line[4:]).get("id") == id
         )[4:])
 
+    wait(lambda line: line.startswith("CAPABILITIES ") and "RGBA8" in line.split())
     wait(lambda line: line == "READY 1")
+    if rgba:
+        send("PIXEL-FORMAT RGBA8")
     send("FRAME-CREDIT 1")
     send("VISIBLE 1")
     send("SIZE 1 519 331 1")
     send("FOCUS 1")
     first_frame = wait(lambda line: line.startswith("FRAME ") and line.endswith(" 1 519 331"))
     sequence = int(first_frame.split()[1])
-    assert (frame_dir / "frame-1.argb").stat().st_size == 519 * 331 * 4
+    frame_file = frame_dir / "frame-1.argb"
+    assert frame_file.stat().st_size == 519 * 331 * 4
+    with frame_file.open("rb") as frame:
+        frame.seek((3 * 519 + 3) * 4)
+        expected = (0x14, 0x18, 0x27, 0xFF) if rgba else (0x27, 0x18, 0x14, 0xFF)
+        assert frame.read(4) == bytes(expected), "The frame has an incorrect pixel layout"
 
     envelope = json.loads(wait(lambda line: line.startswith("RPC "))[4:])
     assert envelope["method"] == "demo/echo" and envelope["params"] == "Flutter 你好"
@@ -79,7 +87,8 @@ def check(process, frame_dir):
     rpc({"type": "request", "id": 200, "method": "counter/get", "params": None})
     assert reply(200)["value"] == 0
 
-    send("CLICK 259 202")
+    send("POINTER down 1 259 202")
+    send("POINTER up 1 259 202")
     wait(lambda line: line == "COUNTER=1")
     send(f"KEY {0x70052} {0x00100000304} ")
     wait(lambda line: line == "COUNTER=2")
@@ -89,6 +98,36 @@ def check(process, frame_dir):
     assert sum(line.startswith("FRAME ") for line in lines) == 1
     send(f"FRAME-ACK {sequence}")
     wait(lambda line: line.startswith("FRAME ") and int(line.split()[1]) > sequence)
+    send("POINTER down 1 8 12")
+    send("POINTER move 1 12 18")
+    send("POINTER up 1 12 18")
+    wait(lambda line: line == "MOVE=12.0,18.0")
+    send("SCROLL 400 200 0.25 -1.75")
+    wait(lambda line: line == "SCROLL=0.25,-1.75")
+    start = len(lines)
+    send("POINTER down 1 260 264")
+    send("POINTER up 1 260 264")
+    wait(lambda line: line.startswith("TEXTINPUT ") and
+         json.loads(line[10:]).get("method") == "TextInput.show", start)
+    client = None
+    for line in lines:
+        if line.startswith("TEXTINPUT "):
+            message = json.loads(line[10:])
+            if message["method"] == "TextInput.setClient":
+                client = message["args"][0]
+            elif message["method"] == "TextInput.clearClient":
+                client = None
+    assert client is not None
+    send("TEXTINPUT " + json.dumps({
+        "method": "TextInputClient.updateEditingState",
+        "args": [client, {"text": "中🤔", "selectionBase": 3, "selectionExtent": 3,
+                          "selectionAffinity": "TextAffinity.downstream",
+                          "selectionIsDirectional": False, "composingBase": -1, "composingExtent": -1}],
+    }, ensure_ascii=False))
+    rpc({"type": "request", "id": 204, "method": "counter/input", "params": None})
+    assert reply(204)["value"] == "中🤔"
+    send(f"KEY-MOD 2 {0x70050} {0x00100000302}")
+    wait(lambda line: line == "LEFT_SHIFT=true")
     send("VISIBLE 0")
     send("VISIBLE 1")
     send("SIZE 2 1038 662 2")
@@ -98,8 +137,12 @@ def check(process, frame_dir):
     assert reply(201)["value"] == 2
     rpc({"type": "request", "id": 202, "method": "not_registered", "params": None})
     assert reply(202)["code"] == "method_not_found"
-    print("Flutter host frame, Retina viewport, input, visibility and bidirectional RPC passed.")
+    send("SIZE 3 1038 662 2")
+    wait(lambda line: line.startswith("FRAME ") and line.endswith(" 3 1038 662"))
 
 
 if __name__ == "__main__":
-    run(Path(sys.argv[1]).resolve())
+    bundle = Path(sys.argv[1]).resolve()
+    run(bundle)
+    run(bundle, rgba=True)
+    print("Flutter host BGRA/RGBA frames, frame credit, Retina, input, visibility and RPC passed.")

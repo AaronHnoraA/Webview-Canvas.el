@@ -1,13 +1,18 @@
 ;;; emacs-flutter.el --- Flutter Engine sessions in Emacs  -*- lexical-binding: t; -*-
 
 ;; Version: 0.1.0
-;; Package-Requires: ((emacs "32.0.50"))
+;; Package-Requires: ((emacs "32.0.50") (egfx "0.2.1"))
 
 (require 'cl-lib)
 (require 'json)
 (require 'subr-x)
 (require 'emacs-flutter-canvas)
 (require 'emacs-flutter-input)
+(require 'emacs-flutter-text)
+
+(declare-function emacs-flutter-egfx-available-p "emacs-flutter-egfx" (&optional frame))
+(declare-function emacs-flutter-egfx-present "emacs-flutter-egfx" (session file width height scale))
+(declare-function emacs-flutter-egfx--close "emacs-flutter-egfx" ())
 
 (defconst emacs-flutter--max-message 262139)
 (defvar emacs-flutter--sessions nil)
@@ -16,8 +21,9 @@
 
 (cl-defstruct (emacs-flutter-session (:constructor emacs-flutter--make-session))
   buffer process directory window geometry visible focused ready closed
-  methods exit-function pending (incoming (make-hash-table))
-  (next-id 0) (generation 0) (sequence 0) (displayed 0))
+  methods exit-function presentation capabilities (pixel-format 'bgra8)
+  pending (incoming (make-hash-table))
+  (next-id 0) (generation 0) (sequence 0) (displayed 0) (presented-frames 0))
 
 (defun emacs-flutter--send (session message)
   (let ((process (emacs-flutter-session-process session)))
@@ -152,22 +158,30 @@ TIMEOUT is in seconds and defaults to five."
            (file (expand-file-name (format "frame-%d.argb" generation) directory))
            (attributes (file-attributes file))
            (scale (/ 1.0 (nth 2 (emacs-flutter-session-geometry session)))))
-      (when (and attributes (= (file-attribute-size attributes) (* width height 4)))
-        (emacs-flutter-canvas-present file width height scale)
+      (when (and attributes (= (file-attribute-size attributes) (* width height 4))
+                 (emacs-flutter-egfx-present session file width height scale))
         (unless (= generation (emacs-flutter-session-displayed session))
           (dolist (old (directory-files directory t "^frame-[0-9]+\\.argb$"))
             (unless (equal old file) (delete-file old))))
         (setf (emacs-flutter-session-sequence session) sequence
-              (emacs-flutter-session-displayed session) generation)))))
+              (emacs-flutter-session-displayed session) generation)
+        (cl-incf (emacs-flutter-session-presented-frames session))))))
 
 (defun emacs-flutter--receive-line (session line)
   (cond
+   ((string-prefix-p "CAPABILITIES " line)
+    (setf (emacs-flutter-session-capabilities session) (split-string (substring line 13))))
    ((equal line "READY 1")
     (setf (emacs-flutter-session-ready session) t)
     (emacs-flutter--send session "FRAME-CREDIT 1")
+    (when (member "RGBA8" (emacs-flutter-session-capabilities session))
+      (setf (emacs-flutter-session-pixel-format session) 'rgba8)
+      (emacs-flutter--send session "PIXEL-FORMAT RGBA8"))
     (emacs-flutter--queue-reconcile))
    ((string-prefix-p "RPC " line)
     (emacs-flutter--receive-rpc session (substring line 4)))
+   ((string-prefix-p "TEXTINPUT " line)
+    (emacs-flutter--text-receive (substring line 10)))
    ((string-match "\\`FRAME \\([0-9]+\\) \\([0-9]+\\) \\([0-9]+\\) \\([0-9]+\\)\\'" line)
     (let ((frame (mapcar (lambda (group) (string-to-number (match-string group line))) '(1 2 3 4))))
       (unwind-protect
@@ -183,17 +197,21 @@ TIMEOUT is in seconds and defaults to five."
                  (not (emacs-flutter-session-closed session)))
         (let ((lines (concat (process-get process 'fragment) output))
               (start 0))
-          (while (string-match "\n" lines start)
+          (while (and (buffer-live-p buffer)
+                      (not (emacs-flutter-session-closed session))
+                      (eq session (buffer-local-value 'emacs-flutter--session buffer))
+                      (string-match "\n" lines start))
             (let ((line (substring lines start (match-beginning 0))))
               (setq start (match-end 0))
               (when (and (not (process-get process 'dropping-line))
-                         (<= (string-bytes line) (+ 4 emacs-flutter--max-message)))
+                         (<= (string-bytes line) (+ 10 emacs-flutter--max-message)))
                 (condition-case err
-                    (emacs-flutter--receive-line session line)
+                    (with-current-buffer buffer
+                      (emacs-flutter--receive-line session line))
                   (error (message "Flutter host: %s" (error-message-string err)))))
               (process-put process 'dropping-line nil)))
           (let ((tail (substring lines start)))
-            (when (> (string-bytes tail) (+ 4 emacs-flutter--max-message))
+            (when (> (string-bytes tail) (+ 10 emacs-flutter--max-message))
               (process-put process 'dropping-line t))
             (process-put process 'fragment
                          (unless (process-get process 'dropping-line) tail))))))))
@@ -205,19 +223,22 @@ TIMEOUT is in seconds and defaults to five."
 
 (defun emacs-flutter--reconcile-session (session)
   (let* ((buffer (emacs-flutter-session-buffer session))
+         (old-window (emacs-flutter-session-window session))
          (windows (get-buffer-window-list buffer nil 'visible))
          (window (cond ((memq (selected-window) windows) (selected-window))
-                       ((memq (emacs-flutter-session-window session) windows)
-                        (emacs-flutter-session-window session))
+                       ((memq old-window windows) old-window)
                        (t (car windows)))))
     (setf (emacs-flutter-session-window session) window)
     (unless (eq (not (null window)) (emacs-flutter-session-visible session))
       (setf (emacs-flutter-session-visible session) (not (null window))
             (emacs-flutter-session-geometry session) nil)
-      (emacs-flutter--send session (if window "VISIBLE 1" "VISIBLE 0")))
+      (emacs-flutter--send session (if window "VISIBLE 1" "VISIBLE 0"))
+      (when (and (not window) (featurep 'emacs-flutter-egfx))
+        (with-current-buffer buffer
+          (emacs-flutter-egfx--close))))
     (when window
       (let ((geometry (emacs-flutter--geometry window)))
-        (unless (or (equal geometry (emacs-flutter-session-geometry session))
+        (unless (or (and (eq window old-window) (equal geometry (emacs-flutter-session-geometry session)))
                     (<= (car geometry) 0) (<= (cadr geometry) 0))
           (setf (emacs-flutter-session-geometry session) geometry)
           (emacs-flutter--send session (apply #'format "SIZE %d %d %d %.4f"
@@ -231,12 +252,17 @@ TIMEOUT is in seconds and defaults to five."
 
 (defun emacs-flutter--reconcile ()
   (setq emacs-flutter--reconcile-timer nil)
-  (dolist (session emacs-flutter--sessions)
-    (when (and (emacs-flutter-session-ready session) (not (emacs-flutter-session-closed session)))
-      (emacs-flutter--reconcile-session session))))
+  (dolist (session (copy-sequence emacs-flutter--sessions))
+    (cond
+     ((emacs-flutter-session-closed session)
+      (setq emacs-flutter--sessions (delq session emacs-flutter--sessions)))
+     ((not (buffer-live-p (emacs-flutter-session-buffer session)))
+      (emacs-flutter--close session t))
+     ((emacs-flutter-session-ready session)
+      (emacs-flutter--reconcile-session session)))))
 
 (defun emacs-flutter--queue-reconcile (&rest _)
-  (unless emacs-flutter--reconcile-timer
+  (when (and emacs-flutter--sessions (not emacs-flutter--reconcile-timer))
     (setq emacs-flutter--reconcile-timer (run-at-time 0.02 nil #'emacs-flutter--reconcile))))
 
 (defun emacs-flutter--cleanup-output (session)
@@ -281,6 +307,12 @@ TIMEOUT is in seconds and defaults to five."
                                  (emacs-flutter--error "closed" "Flutter session closed"))))
     (let ((buffer (emacs-flutter-session-buffer session))
           (process (emacs-flutter-session-process session)))
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (emacs-flutter--text-reset)
+          (when (featurep 'emacs-flutter-egfx)
+            (condition-case err (emacs-flutter-egfx--close)
+              (error (message "Flutter presentation cleanup: %s" (error-message-string err)))))))
       (when (and (not keep-buffer) (buffer-live-p buffer)) (kill-buffer buffer))
       (if (process-live-p process)
           (progn
@@ -301,19 +333,23 @@ TIMEOUT is in seconds and defaults to five."
     (let ((ratio (nth 2 (emacs-flutter-session-geometry session))))
       (emacs-flutter--send session (format "CLICK %d %d" (round (* x ratio)) (round (* y ratio)))))))
 
-(defun emacs-flutter-send-key (session physical logical &optional character)
+(defun emacs-flutter-send-key (session physical logical &optional character modifiers)
   "Send a Flutter key press to SESSION.
 PHYSICAL is a USB HID code, LOGICAL a Flutter key ID, and CHARACTER either
-nil or a single printable character as a string."
+nil or a single printable character as a string.  MODIFIERS is a bit mask
+for Control (1), Shift (2), Alt (4), and Command (8)."
   (unless (or (null character)
               (and (stringp character) (= (length character) 1)
                    (>= (aref character 0) 32)))
     (error "Invalid Flutter key character"))
   (when (emacs-flutter-session-visible session)
-    (emacs-flutter--send session (format "KEY %d %d %s" physical logical (or character "")))))
+    (if (and modifiers (> modifiers 0)
+             (member "KEY-MOD" (emacs-flutter-session-capabilities session)))
+        (emacs-flutter--send session (format "KEY-MOD %d %d %d" modifiers physical logical))
+      (emacs-flutter--send session (format "KEY %d %d %s" physical logical (or character ""))))))
 
-(defun emacs-flutter--pointer-position (event)
-  (let* ((position (event-start event))
+(defun emacs-flutter--pointer-position (event &optional end)
+  (let* ((position (if end (event-end event) (event-start event)))
          (window (posn-window position)))
     (when (and (window-live-p window)
                (eq (window-buffer window) (current-buffer))
@@ -321,24 +357,95 @@ nil or a single printable character as a string."
                (equal (posn-image position) emacs-flutter-canvas--image))
       (posn-object-x-y position))))
 
+(defun emacs-flutter--send-pointer (session phase button position)
+  (when (and (emacs-flutter-session-visible session)
+             (= (emacs-flutter-session-generation session) (emacs-flutter-session-displayed session)))
+    (let ((ratio (nth 2 (emacs-flutter-session-geometry session))))
+      (emacs-flutter--send session (format "POINTER %s %d %d %d" phase button
+                                         (round (* (car position) ratio))
+                                         (round (* (cdr position) ratio)))))))
+
+(defun emacs-flutter--mouse-down (event)
+  "Track a Flutter pointer press from EVENT until release or cancellation."
+  (interactive "e")
+  (when-let* ((window (posn-window (event-start event)))
+              ((window-live-p window)))
+    (with-current-buffer (window-buffer window)
+      (when-let* ((session emacs-flutter--session)
+                  ((member "POINTER" (emacs-flutter-session-capabilities session)))
+                  (type (event-basic-type event))
+                  (button (alist-get type '((mouse-1 . 1) (mouse-2 . 4) (mouse-3 . 2))))
+                  (position (emacs-flutter--pointer-position event))
+                  ((progn
+                     (unless (eq window (selected-window))
+                       (select-window window)
+                       (emacs-flutter--reconcile-session session))
+                     (emacs-flutter--send-pointer session "down" button position))))
+        (let ((tracking t)
+              (generation (emacs-flutter-session-generation session)))
+          (unwind-protect
+              (track-mouse
+                (while tracking
+                  (let ((next (read-event)))
+                    (cond
+                     ((or (emacs-flutter-session-closed session)
+                          (/= generation (emacs-flutter-session-generation session)))
+                      (setq tracking nil))
+                     ((mouse-movement-p next)
+                      (when-let* ((new (emacs-flutter--pointer-position next)))
+                        (unless (equal position new)
+                          (setq position new)
+                          (emacs-flutter--send-pointer session "move" button position))))
+                     ((eq (event-basic-type next) type)
+                      (when-let* ((release (emacs-flutter--pointer-position next t)))
+                        (setq position release)
+                        (emacs-flutter--send-pointer session "up" button position))
+                      (setq tracking nil))
+                     ((memq (event-basic-type next) '(wheel-up wheel-down wheel-left wheel-right))
+                      (emacs-flutter--mouse-scroll next))
+                     (t
+                      (push next unread-command-events)
+                      (setq tracking nil))))))
+            (emacs-flutter--send-pointer session "cancel" button position)))))))
+
 (defun emacs-flutter--mouse-click (event)
   (interactive "e")
-  (when-let* ((xy (emacs-flutter--pointer-position event)) (session emacs-flutter--session))
-    (emacs-flutter-click-at session (car xy) (cdr xy))))
+  (when-let* ((window (posn-window (event-start event)))
+              ((window-live-p window)))
+    (with-current-buffer (window-buffer window)
+      (when-let* ((xy (emacs-flutter--pointer-position event)) (session emacs-flutter--session))
+        (unless (eq window (selected-window))
+          (select-window window)
+          (emacs-flutter--reconcile-session session))
+        (emacs-flutter-click-at session (car xy) (cdr xy))))))
 
-(defun emacs-flutter--mouse-scroll (event)
-  (interactive "e")
-  (when-let* ((xy (emacs-flutter--pointer-position event)) (session emacs-flutter--session)
-              (ratio (nth 2 (emacs-flutter-session-geometry session))))
-    (let ((delta (emacs-flutter--scroll-deltas event)))
+(defun emacs-flutter--send-scroll (session position delta)
+  (when (and (emacs-flutter-session-visible session)
+             (= (emacs-flutter-session-generation session) (emacs-flutter-session-displayed session)))
+    (let ((ratio (nth 2 (emacs-flutter-session-geometry session))))
       (emacs-flutter--send session (format "SCROLL %d %d %.3f %.3f"
-                                         (round (* (car xy) ratio))
-                                         (round (* (cdr xy) ratio))
+                                         (round (* (car position) ratio))
+                                         (round (* (cdr position) ratio))
                                          (* (car delta) ratio)
                                          (* (cdr delta) ratio))))))
 
+(defun emacs-flutter--mouse-scroll (event)
+  (interactive "e")
+  (when-let* ((window (posn-window (event-start event)))
+              ((window-live-p window)))
+    (with-current-buffer (window-buffer window)
+      (when-let* ((session emacs-flutter--session)
+                  ((eq window (emacs-flutter-session-window session)))
+                  (xy (emacs-flutter--pointer-position event)))
+        (emacs-flutter--send-scroll session xy (emacs-flutter--scroll-deltas event))))))
+
 (defvar-keymap emacs-flutter-mode-map
   :parent emacs-flutter-canvas-mode-map
+  "<down-mouse-1>" #'emacs-flutter--mouse-down
+  "<double-down-mouse-1>" #'emacs-flutter--mouse-down
+  "<triple-down-mouse-1>" #'emacs-flutter--mouse-down
+  "<down-mouse-2>" #'emacs-flutter--mouse-down
+  "<down-mouse-3>" #'emacs-flutter--mouse-down
   "<mouse-1>" #'emacs-flutter--mouse-click
   "<double-mouse-1>" #'emacs-flutter--mouse-click
   "<wheel-up>" #'emacs-flutter--mouse-scroll
@@ -360,10 +467,17 @@ and ICU data. METHODS is an alist of method names to functions of
 (SESSION PARAMS), returning a JSON-compatible value or a deferred action.
 DISPLAY-FUNCTION, if supplied, receives the newly created buffer and displays it.
 EXIT-FUNCTION, if supplied, receives (SESSION STATUS) after an unexpected host
-exit.  It can keep the buffer by returning non-nil."
+exit.  It can keep the buffer by returning non-nil.
+EGFX presents frames through its GPU backend or Emacs Canvas fallback."
   (unless (and (file-executable-p runner) (file-readable-p icu)
                (file-readable-p (expand-file-name "kernel_blob.bin" assets)))
     (user-error "A matching Flutter runner, debug bundle and ICU data are required"))
+  (unless (and (locate-library "egfx") (require 'emacs-flutter-egfx nil t)
+               (emacs-flutter-egfx-available-p (and (window-live-p window) (window-frame window))))
+    (user-error "Install EGFX with a usable native GPU or Emacs Canvas backend"))
+  (setq runner (expand-file-name runner)
+        assets (expand-file-name assets)
+        icu (expand-file-name icu))
   (let* ((buffer (generate-new-buffer name))
          (directory (make-temp-file "emacs-flutter-" t))
          (session (emacs-flutter--make-session :buffer buffer :directory directory
