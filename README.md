@@ -50,7 +50,8 @@ capability. Emacs can call registered Dart methods using
 `emacs-flutter-request`.
 
 Use `:display-function` to place the buffer in a host-managed window or child
-frame. Enable `emacs-flutter-keyboard-mode` in the buffer to pass common
+frame. Use `:exit-function` to offer a fallback if the Engine process exits.
+Enable `emacs-flutter-keyboard-mode` in the buffer to pass common
 letters, digits and navigation keys to Flutter. `C-c C-k` closes the buffer.
 
 Apps can add `emacs-flutter-editor-methods` to their capability table for

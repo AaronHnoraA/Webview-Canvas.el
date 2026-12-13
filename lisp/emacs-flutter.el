@@ -16,7 +16,8 @@
 
 (cl-defstruct (emacs-flutter-session (:constructor emacs-flutter--make-session))
   buffer process directory window geometry visible focused ready closed
-  methods pending (incoming (make-hash-table)) (next-id 0) (generation 0) (sequence 0) (displayed 0))
+  methods exit-function pending (incoming (make-hash-table))
+  (next-id 0) (generation 0) (sequence 0) (displayed 0))
 
 (defun emacs-flutter--send (session message)
   (let ((process (emacs-flutter-session-process session)))
@@ -245,8 +246,15 @@ TIMEOUT is in seconds and defaults to five."
               (session (process-get process 'emacs-flutter-session)))
     (emacs-flutter--cleanup-output session)
     (unless (emacs-flutter-session-closed session)
-      (emacs-flutter-close session)
-      (message "Flutter host exited with status %d" (process-exit-status process)))))
+      (let ((callback (emacs-flutter-session-exit-function session))
+            (buffer (emacs-flutter-session-buffer session))
+            (status (process-exit-status process)))
+        (emacs-flutter--close session (functionp callback))
+        (when (and callback (buffer-live-p buffer))
+          (unless (condition-case err (funcall callback session status)
+                    (error (message "Flutter exit callback: %s" (error-message-string err)) nil))
+            (kill-buffer buffer)))
+        (message "Flutter host exited with status %d" status)))))
 
 (defun emacs-flutter-close (session)
   "Close SESSION and cancel its pending callbacks."
@@ -341,19 +349,23 @@ nil or a single printable character as a string."
   (add-hook 'change-major-mode-hook #'emacs-flutter--buffer-closed nil t)
   (add-hook 'window-size-change-functions #'emacs-flutter--queue-reconcile nil t))
 
-(cl-defun emacs-flutter-open (&key runner assets icu (name "*Flutter*") methods window display-function)
+(cl-defun emacs-flutter-open (&key runner assets icu (name "*Flutter*") methods window
+                                  display-function exit-function)
   "Open a Flutter app and return its session.
 RUNNER, ASSETS and ICU are paths to a matching host, debug asset directory
 and ICU data. METHODS is an alist of method names to functions of
 (SESSION PARAMS), returning a JSON-compatible value or a deferred action.
-DISPLAY-FUNCTION, if supplied, receives the newly created buffer and displays it."
+DISPLAY-FUNCTION, if supplied, receives the newly created buffer and displays it.
+EXIT-FUNCTION, if supplied, receives (SESSION STATUS) after an unexpected host
+exit.  It can keep the buffer by returning non-nil."
   (unless (and (file-executable-p runner) (file-readable-p icu)
                (file-readable-p (expand-file-name "kernel_blob.bin" assets)))
     (user-error "A matching Flutter runner, debug bundle and ICU data are required"))
   (let* ((buffer (generate-new-buffer name))
          (directory (make-temp-file "emacs-flutter-" t))
          (session (emacs-flutter--make-session :buffer buffer :directory directory
-                                             :methods methods :pending (make-hash-table))))
+                                             :methods methods :exit-function exit-function
+                                             :pending (make-hash-table))))
     (condition-case err
         (progn
           (with-current-buffer buffer

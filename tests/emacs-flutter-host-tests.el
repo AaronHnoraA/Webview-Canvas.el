@@ -92,3 +92,23 @@
       (funcall action)
       (should ran)
       (should (equal "我的输入" (plist-get reply :value))))))
+
+(ert-deftest emacs-flutter-app-can-keep-buffer-after-host-exit ()
+  (with-temp-buffer
+    (let* ((deadline (+ (float-time) 5))
+           (status nil)
+           (session (emacs-flutter--make-session
+                     :buffer (current-buffer)
+                     :exit-function (lambda (finished code)
+                                      (should (emacs-flutter-session-closed finished))
+                                      (setq status code)
+                                      t)))
+           (process (make-process :name "flutter-failing-test-host"
+                                  :command '("/usr/bin/false")
+                                  :sentinel #'emacs-flutter--sentinel)))
+      (process-put process 'emacs-flutter-session session)
+      (setf (emacs-flutter-session-process session) process)
+      (while (and (null status) (< (float-time) deadline))
+        (accept-process-output process 0.05))
+      (should (= status 1))
+      (should (buffer-live-p (emacs-flutter-session-buffer session))))))

@@ -64,3 +64,12 @@ IOSurface-backed 纹理。若 Cocoa 的 Canvas 刷新占主要开销，则单独
   纯 Canvas 更新作为显示基线。Canvas 刷新调用返回和实际屏幕呈现分开计时。
 - 验证隐藏、重开、关闭、宿主退出，以及图形能力缺失时应用的文本入口。
   第一版的这些结果作为选取下一个迁移对象的依据。
+
+## 开发工具
+
+现有 Flutter 应用可以用 `flutter-run-or-hot-reload` 在普通 Flutter 目标上开发。
+设备选择器读取 `flutter devices --machine`，热重载由 `flutter run` 处理。
+[amake/flutter.el 源码](https://github.com/amake/flutter.el/blob/master/flutter.el)
+
+Canvas 接入这套工作流需要注册 Flutter 自定义设备，并在开发模式下启用 Dart VM
+服务。日常使用继续分发可独立启动的 Canvas bundle。
