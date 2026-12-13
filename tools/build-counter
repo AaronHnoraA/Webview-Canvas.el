@@ -46,7 +46,7 @@ printf '%s  %s\n' "$engine_sha" "$work/embedder.zip" | shasum -a 256 -c -
 framework="$stage/FlutterEmbedder.framework"
 mkdir -p "$framework"
 ditto -x -k "$work/embedder.zip" "$framework"
-lipo -verify_arch arm64 "$framework/FlutterEmbedder"
+lipo "$framework/FlutterEmbedder" -verify_arch arm64
 xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
   -I "$framework/Headers" -F "$stage" -framework FlutterEmbedder \
   -framework CoreFoundation -Wl,-rpath,@loader_path \
