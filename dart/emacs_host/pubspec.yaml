@@ -1,0 +1,10 @@
+name: emacs_host
+description: Asynchronous communication with the Emacs Flutter host.
+version: 0.1.0
+
+environment:
+  sdk: ">=3.13.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter

@@ -1,0 +1,6 @@
+*.elc
+.dart_tool/
+build/
+dist/
+.packages
+examples/counter/pubspec.lock

@@ -1,0 +1,320 @@
+#include "FlutterEmbedder.h"
+#include <CoreFoundation/CoreFoundation.h>
+#include <pthread.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <unistd.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
+static uint8_t *frame, *snapshot;
+static size_t width, height;
+static unsigned int generation, frames;
+static bool ready, visible;
+static const char rpc_channel[] = "emacs-flutter/host.v1";
+
+struct host {
+  FlutterEngine engine;
+  CFRunLoopRef loop;
+  CFRunLoopSourceRef redraw;
+  const char *directory;
+  unsigned int seen;
+  char line[262144];
+  size_t used;
+  bool discard_line;
+  bool success;
+};
+
+static bool present(void *data, const void *pixels, size_t stride, size_t rows) {
+  struct host *host = data;
+  pthread_mutex_lock(&guard);
+  const bool updated = visible && frame && rows == height && stride == width * 4;
+  if (updated) {
+    memcpy(frame, pixels, stride * rows);
+    ++frames;
+    ready = true;
+  }
+  pthread_mutex_unlock(&guard);
+  if (updated) {
+    CFRunLoopSourceSignal(host->redraw);
+    CFRunLoopWakeUp(host->loop);
+  }
+  return true;
+}
+
+static bool resize(FlutterEngine engine, unsigned int next, size_t w, size_t h, double ratio) {
+  if (next <= generation || !w || !h || w > 16384 || h > 16384 || w * h > 64 * 1024 * 1024 || !(ratio >= 1.0 && ratio <= 8.0))
+    return true;
+  uint8_t *next_frame = malloc(w * h * 4);
+  uint8_t *next_snapshot = malloc(w * h * 4);
+  if (!next_frame || !next_snapshot) {
+    free(next_frame);
+    free(next_snapshot);
+    return false;
+  }
+
+  pthread_mutex_lock(&guard);
+  free(frame);
+  frame = next_frame;
+  width = w;
+  height = h;
+  generation = next;
+  ready = false;
+  pthread_mutex_unlock(&guard);
+  free(snapshot);
+  snapshot = next_snapshot;
+
+  const FlutterWindowMetricsEvent metrics = {
+    .struct_size = sizeof(FlutterWindowMetricsEvent),
+    .width = w, .height = h, .pixel_ratio = ratio,
+  };
+  return FlutterEngineSendWindowMetricsEvent(engine, &metrics) == kSuccess;
+}
+
+static bool click(FlutterEngine engine, double x, double y) {
+  const FlutterPointerPhase phases[] = {kAdd, kDown, kUp, kRemove};
+  FlutterPointerEvent events[sizeof(phases) / sizeof(phases[0])];
+  const size_t timestamp = FlutterEngineGetCurrentTime() / 1000;
+  for (size_t i = 0; i < sizeof(events) / sizeof(events[0]); ++i) {
+    events[i] = (FlutterPointerEvent){
+      .struct_size = sizeof(FlutterPointerEvent),
+      .phase = phases[i],
+      .timestamp = timestamp + i,
+      .x = x, .y = y,
+      .device_kind = kFlutterPointerDeviceKindMouse,
+      .buttons = phases[i] == kDown ? kFlutterPointerButtonMousePrimary : 0,
+    };
+  }
+  return FlutterEngineSendPointerEvent(engine, events, sizeof(events) / sizeof(events[0])) == kSuccess;
+}
+
+static bool publish(const char *directory, unsigned int *seen) {
+  pthread_mutex_lock(&guard);
+  const unsigned int serial = frames;
+  const bool changed = visible && ready && serial != *seen;
+  const size_t bytes = width * height * 4;
+  if (changed) {
+    uint8_t *swap = snapshot;
+    snapshot = frame;
+    frame = swap;
+    ready = false;
+  }
+  pthread_mutex_unlock(&guard);
+  if (!changed) return true;
+  uint8_t *pixels = snapshot;
+
+  /* The software present callback supplies RGBA8888. Emacs expects
+     native-endian ARGB32, which is BGRA in memory on the arm64 target. */
+  for (size_t i = 0; i < bytes; i += 4) {
+    const uint8_t red = pixels[i];
+    pixels[i] = pixels[i + 2];
+    pixels[i + 2] = red;
+  }
+
+  char staging[PATH_MAX], destination[PATH_MAX];
+  if (snprintf(staging, sizeof(staging), "%s/frame.tmp", directory) >= (int)sizeof(staging) ||
+      snprintf(destination, sizeof(destination), "%s/frame-%u.argb", directory, generation) >= (int)sizeof(destination))
+    return false;
+  FILE *file = fopen(staging, "wb");
+  if (!file) return false;
+  const bool wrote = fwrite(pixels, 1, bytes, file) == bytes;
+  if (fclose(file) != 0 || !wrote || rename(staging, destination) != 0) return false;
+  *seen = serial;
+  printf("FRAME %u %u %zu %zu\n", serial, generation, width, height);
+  fflush(stdout);
+  return true;
+}
+
+static void stop(struct host *host, bool success) {
+  host->success = success;
+  CFRunLoopStop(host->loop);
+}
+
+static void render_ready(void *data) {
+  struct host *host = data;
+  if (!publish(host->directory, &host->seen))
+    stop(host, false);
+}
+
+static bool send_message(FlutterEngine engine, const char *channel, const char *body) {
+  const FlutterPlatformMessage message = {
+    .struct_size = sizeof(FlutterPlatformMessage),
+    .channel = channel,
+    .message = (const uint8_t *)body,
+    .message_size = strlen(body),
+  };
+  return FlutterEngineSendPlatformMessage(engine, &message) == kSuccess;
+}
+
+static void receive_message(const FlutterPlatformMessage *message, void *data) {
+  struct host *host = data;
+  if (strcmp(message->channel, rpc_channel) == 0 && message->message_size &&
+      message->message_size < sizeof(host->line) - 4 &&
+      !memchr(message->message, '\n', message->message_size) &&
+      !memchr(message->message, '\0', message->message_size)) {
+    flockfile(stdout);
+    fputs("RPC ", stdout);
+    fwrite(message->message, 1, message->message_size, stdout);
+    fputc('\n', stdout);
+    fflush(stdout);
+    funlockfile(stdout);
+  }
+  if (message->response_handle)
+    FlutterEngineSendPlatformMessageResponse(host->engine, message->response_handle, NULL, 0);
+}
+
+static bool set_visible(FlutterEngine engine, bool show) {
+  pthread_mutex_lock(&guard);
+  bool changed = visible != show;
+  visible = show;
+  ready = false;
+  pthread_mutex_unlock(&guard);
+  if (!changed) return true;
+  return send_message(engine, "flutter/lifecycle",
+                      show ? "AppLifecycleState.resumed" : "AppLifecycleState.hidden");
+}
+
+static bool scroll(FlutterEngine engine, int x, int y, double dx, double dy) {
+  const size_t timestamp = FlutterEngineGetCurrentTime() / 1000;
+  FlutterPointerEvent events[] = {
+    {.struct_size = sizeof(FlutterPointerEvent), .phase = kAdd, .timestamp = timestamp,
+     .device_kind = kFlutterPointerDeviceKindMouse, .x = x, .y = y},
+    {.struct_size = sizeof(FlutterPointerEvent), .phase = kHover, .timestamp = timestamp + 1,
+     .device_kind = kFlutterPointerDeviceKindMouse, .x = x, .y = y,
+     .signal_kind = kFlutterPointerSignalKindScroll, .scroll_delta_x = dx, .scroll_delta_y = dy},
+    {.struct_size = sizeof(FlutterPointerEvent), .phase = kRemove, .timestamp = timestamp + 2,
+     .device_kind = kFlutterPointerDeviceKindMouse, .x = x, .y = y},
+  };
+  return FlutterEngineSendPointerEvent(engine, events, sizeof(events) / sizeof(events[0])) == kSuccess;
+}
+
+static bool key(FlutterEngine engine, uint64_t physical, uint64_t logical, const char *character) {
+  const double timestamp = FlutterEngineGetCurrentTime() / 1000.0;
+  FlutterKeyEvent event = {
+    .struct_size = sizeof(FlutterKeyEvent), .timestamp = timestamp,
+    .physical = physical, .logical = logical,
+    .device_type = kFlutterKeyEventDeviceTypeKeyboard, .type = kFlutterKeyEventTypeDown,
+    .character = *character ? character : NULL,
+  };
+  if (FlutterEngineSendKeyEvent(engine, &event, NULL, NULL) != kSuccess)
+    return false;
+  event.type = kFlutterKeyEventTypeUp;
+  event.timestamp = timestamp + 1;
+  event.character = NULL;
+  return FlutterEngineSendKeyEvent(engine, &event, NULL, NULL) == kSuccess;
+}
+
+static bool command(struct host *host) {
+  host->line[host->used] = 0;
+  host->used = 0;
+  int x, y, show, offset = 0;
+  unsigned int next;
+  size_t w, h;
+  double a, b;
+  unsigned long long physical, logical;
+  if (strncmp(host->line, "RPC ", 4) == 0)
+    return send_message(host->engine, rpc_channel, host->line + 4);
+  if (sscanf(host->line, "VISIBLE %d", &show) == 1)
+    return set_visible(host->engine, show != 0);
+  if (sscanf(host->line, "SIZE %u %zu %zu %lf", &next, &w, &h, &a) == 4)
+    return resize(host->engine, next, w, h, a);
+  if (!visible) return true;
+  if (sscanf(host->line, "CLICK %d %d", &x, &y) == 2 &&
+      x >= 0 && (size_t)x < width && y >= 0 && (size_t)y < height)
+    return click(host->engine, x, y);
+  if (sscanf(host->line, "SCROLL %d %d %lf %lf", &x, &y, &a, &b) == 4)
+    return scroll(host->engine, x, y, a, b);
+  if (sscanf(host->line, "KEY %llu %llu %n", &physical, &logical, &offset) == 2)
+    return key(host->engine, physical, logical, host->line + offset);
+  return true;
+}
+
+static void input_ready(CFFileDescriptorRef input, CFOptionFlags flags, void *data) {
+  (void)flags;
+  struct host *host = data;
+  char buffer[256];
+  const ssize_t count = read(STDIN_FILENO, buffer, sizeof(buffer));
+  if (count == 0 || (count < 0 && errno != EINTR && errno != EAGAIN)) {
+    stop(host, count == 0);
+    return;
+  }
+  for (ssize_t i = 0; i < count; ++i) {
+    if (buffer[i] == '\n') {
+      if (!host->discard_line && !command(host)) {
+        stop(host, false);
+        return;
+      }
+      host->used = 0;
+      host->discard_line = false;
+    } else if (!host->discard_line && host->used < sizeof(host->line) - 1 && buffer[i] != 0) {
+      host->line[host->used++] = buffer[i];
+    } else {
+      host->discard_line = true;
+    }
+  }
+  CFFileDescriptorEnableCallBacks(input, kCFFileDescriptorReadCallBack);
+}
+
+int main(int argc, char **argv) {
+  if (argc != 4) return 2;
+  const char *engine_args[] = {
+    "emacs-flutter-host", "--disable-impeller", "--disable-vm-service"
+  };
+  const FlutterRendererConfig config = {
+    .type = kSoftware,
+    .software = {
+      .struct_size = sizeof(FlutterSoftwareRendererConfig),
+      .surface_present_callback = present,
+    },
+  };
+  const FlutterProjectArgs project = {
+    .struct_size = sizeof(FlutterProjectArgs),
+    .assets_path = argv[1],
+    .icu_data_path = argv[2],
+    .platform_message_callback = receive_message,
+    .command_line_argc = sizeof(engine_args) / sizeof(engine_args[0]),
+    .command_line_argv = engine_args,
+    .shutdown_dart_vm_when_done = true,
+  };
+  const int initial_flags = fcntl(STDIN_FILENO, F_GETFL);
+  if (initial_flags < 0 || fcntl(STDIN_FILENO, F_SETFL, initial_flags | O_NONBLOCK) < 0)
+    return 1;
+
+  struct host host = {.loop = CFRunLoopGetCurrent(), .directory = argv[3], .success = true};
+  CFRunLoopSourceContext render_context = {.info = &host, .perform = render_ready};
+  host.redraw = CFRunLoopSourceCreate(NULL, 0, &render_context);
+  CFFileDescriptorContext input_context = {.info = &host};
+  CFFileDescriptorRef input = CFFileDescriptorCreate(NULL, STDIN_FILENO, false, input_ready, &input_context);
+  CFRunLoopSourceRef input_source = input ? CFFileDescriptorCreateRunLoopSource(NULL, input, 0) : NULL;
+  if (!host.redraw || !input_source) return 1;
+
+  FlutterEngineResult result = FlutterEngineInitialize(FLUTTER_ENGINE_VERSION, &config, &project, &host, &host.engine);
+  if (result == kSuccess) {
+    result = FlutterEngineRunInitialized(host.engine);
+    if (result != kSuccess) FlutterEngineShutdown(host.engine);
+  }
+  if (result != kSuccess) {
+    fprintf(stderr, "FlutterEngineRun returned %d\n", result);
+  } else {
+    CFRunLoopAddSource(host.loop, host.redraw, kCFRunLoopDefaultMode);
+    CFRunLoopAddSource(host.loop, input_source, kCFRunLoopDefaultMode);
+    CFFileDescriptorEnableCallBacks(input, kCFFileDescriptorReadCallBack);
+    puts("READY 1");
+    fflush(stdout);
+    CFRunLoopRun();
+    result = FlutterEngineShutdown(host.engine);
+  }
+
+  CFFileDescriptorInvalidate(input);
+  CFRunLoopSourceInvalidate(host.redraw);
+  CFRelease(input_source);
+  CFRelease(input);
+  CFRelease(host.redraw);
+  free(frame);
+  free(snapshot);
+  return result == kSuccess && host.success ? 0 : 1;
+}
