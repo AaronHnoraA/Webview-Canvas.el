@@ -1,6 +1,5 @@
 *.elc
-.dart_tool/
 build/
-dist/
-.packages
-examples/counter/pubspec.lock
+vendor/egfx-browser/native/*.dylib
+vendor/egfx-browser/native/*.so
+vendor/egfx-browser/native/*.dll

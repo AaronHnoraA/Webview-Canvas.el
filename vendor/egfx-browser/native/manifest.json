@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "package": "egfx-browser",
+  "modules": [
+    {
+      "name": "egfx-browser-webview",
+      "version": "2",
+      "description": "Cross-platform native OS WebView provider for egfx-browser (macOS WKWebView, Linux dlopen WebKitGTK, Windows Edge WebView2).",
+      "platforms": {
+        "darwin-arm64": {
+          "file": "egfx-browser-webview-v2-darwin-arm64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-darwin-arm64.dylib"
+          ],
+          "sha256": "43ffaa8c800f49ec7112fd1595be62849fa09adbdb3319cb856b182044881e73",
+          "size": 350600
+        },
+        "darwin-x86_64": {
+          "file": "egfx-browser-webview-v2-darwin-x86_64.dylib",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-darwin-x86_64.dylib"
+          ],
+          "sha256": "1913ed35bebc16ea937d128c267cde4f41d0159af85672dd480d8c4a86680d81",
+          "size": 323936
+        },
+        "linux-arm64": {
+          "file": "egfx-browser-webview-v2-linux-arm64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-linux-arm64.so"
+          ],
+          "sha256": "bdd90cf831388783abeae598d8d95b9398b263f8ee5eb8c706abd5b724675a46",
+          "size": 279152
+        },
+        "linux-x86_64": {
+          "file": "egfx-browser-webview-v2-linux-x86_64.so",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-linux-x86_64.so"
+          ],
+          "sha256": "44f2bf9fb767520b80d451e855c8aad4dca57e6bb1b3379b24bbcc6645b35252",
+          "size": 220480
+        },
+        "windows-x86_64": {
+          "file": "egfx-browser-webview-v2-windows-x86_64.dll",
+          "urls": [
+            "https://github.com/emacs-gfx/egfx-browser/releases/download/native-v2/egfx-browser-webview-v2-windows-x86_64.dll"
+          ],
+          "sha256": "e693d0abf5e352d14789f39ed0eea0dd7b0ceab03f19224f36f8cff5cff09f90",
+          "size": 315759
+        }
+      }
+    }
+  ]
+}

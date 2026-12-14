@@ -19,7 +19,7 @@ emacs-flutter-benchmark-counter and select a current Counter bundle. For
 example:
 
 ```elisp
-(load "/path/to/Flutter-Canvas.el/tools/benchmark.el")
+(load "/path/to/Flutter-Canvas/tools/benchmark.el")
 (emacs-flutter-benchmark-counter "/path/to/counter" 5)
 ```
 
