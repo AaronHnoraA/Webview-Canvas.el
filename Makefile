@@ -10,7 +10,7 @@ else
 MODULE := egfx-browser-webview.so
 endif
 
-.PHONY: all native test
+.PHONY: all native test test-js
 all: native
 
 native:
@@ -18,4 +18,7 @@ native:
 
 test: native
 	$(MAKE) -C vendor/egfx-browser/native EMACS="$(EMACS)" EGFX_INCLUDE="$(EGFX_INCLUDE)" test-native
-	$(EMACS) -Q --batch -L "$(EGFX_DIR)" -L lisp -l tests/webview-canvas-tests.el -f ert-run-tests-batch-and-exit
+	$(EMACS) -Q --batch -L "$(EGFX_DIR)" -L lisp -l tests/webview-canvas-tests.el -l tests/ewv-tests.el -f ert-run-tests-batch-and-exit
+
+test-js:
+	node --test tests/ewv-bridge.test.mjs tests/ewv-dom.test.mjs

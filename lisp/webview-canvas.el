@@ -15,9 +15,13 @@
 (defconst webview-canvas--root
   (expand-file-name "../vendor/egfx-browser" (file-name-directory (or load-file-name buffer-file-name))))
 
+(defconst webview-canvas--event-batch-limit 64)
+(defconst webview-canvas--event-batch-seconds 0.004)
+
 (cl-defstruct webview-canvas-session
-  buffer presentation-buffer window rows canvas methods pending next-id ready closed height last-visible
-  startup-timer on-ready on-visible on-hidden on-focus on-error)
+  buffer presentation-buffer window rows canvas methods pending next-id url-page ready closed height last-visible
+  follow-window startup-timer event-head event-tail event-timer
+  on-ready on-visible on-hidden on-focus on-error on-event)
 
 (defun webview-canvas--macos-module-file ()
   "Return the native module with Canvas keyboard support, building it as needed."
@@ -104,17 +108,38 @@
                            (+ (pixels (car spacing)) (pixels (cdr spacing)))
                          (pixels spacing)))))))
 
+(defun webview-canvas--window-shows-app-p (window buffer)
+  (and (window-live-p window) (eq (window-buffer window) buffer)
+       (eq (frame-visible-p (window-frame window)) t)
+       (display-graphic-p (window-frame window))))
+
 (defun webview-canvas--geometry (session)
+  (when (webview-canvas-session-follow-window session)
+    (let* ((buffer (webview-canvas-visible-buffer session))
+           (previous (webview-canvas-session-window session))
+           (selected (selected-window))
+           (window (cond ((webview-canvas--window-shows-app-p selected buffer) selected)
+                         ((webview-canvas--window-shows-app-p previous buffer) previous)
+                         (t (seq-find (lambda (candidate)
+                                        (webview-canvas--window-shows-app-p candidate buffer))
+                                      (get-buffer-window-list buffer nil 'visible))))))
+      (unless (eq window previous)
+        (webview-canvas--unreserve session previous)
+        (setf (webview-canvas-session-window session) window
+              (webview-canvas-session-height session) nil))))
   (let ((visible (webview-canvas-session-visible session)))
     (unless (eq visible (webview-canvas-session-last-visible session))
       (setf (webview-canvas-session-last-visible session) visible)
-      (when (webview-canvas-session-ready session)
-        (when-let* ((callback (if visible (webview-canvas-session-on-visible session)
-                                (webview-canvas-session-on-hidden session))))
-          (run-at-time 0 nil (lambda ()
-                              (when (and (not (webview-canvas-session-closed session))
-                                         (eq visible (webview-canvas-session-visible session)))
-                                (funcall callback session)))))))
+      (when (or (webview-canvas-session-on-event session) (webview-canvas-session-ready session))
+        (run-at-time 0 nil
+                     (lambda ()
+                       (when (and (not (webview-canvas-session-closed session))
+                                  (eq visible (webview-canvas-session-visible session)))
+                         (let ((callback (if visible (webview-canvas-session-on-visible session)
+                                           (webview-canvas-session-on-hidden session))))
+                           (when (and callback (webview-canvas-session-ready session))
+                             (funcall callback session)))
+                         (webview-canvas--event session (list :type (if visible 'visible 'hidden))))))))
     (when visible
       (let* ((window (webview-canvas-session-window session))
              (rows (webview-canvas-session-rows session))
@@ -167,22 +192,27 @@
 (defun webview-canvas--parse (value)
   (json-parse-string value :object-type 'plist :null-object nil :false-object :false))
 
+(defun webview-canvas-cancel-eval (session id reason)
+  "Finish SESSION's evaluation ID with REASON, ignoring any later native result."
+  (let ((pending (webview-canvas-session-pending session)))
+    (when-let* ((entry (gethash id pending)))
+      (remhash id pending)
+      (cancel-timer (car entry))
+      (funcall (cdr entry) nil reason))))
+
 (defun webview-canvas--javascript (session script callback)
   (let* ((canvas (webview-canvas-session-canvas session))
          (pending (webview-canvas-session-pending session))
          (id (cl-incf (webview-canvas-session-next-id session)))
-         (timer (run-at-time 5 nil
-                             (lambda ()
-                               (when (gethash id pending)
-                                 (remhash id pending)
-                                 (funcall callback nil "WebView response timed out"))))))
+         (timer (run-at-time 5 nil #'webview-canvas-cancel-eval
+                             session id "WebView response timed out")))
     (puthash id (cons timer callback) pending)
-    (unless (condition-case err
-                (egfx-native-call canvas 'eval-js id script)
-              (error (message "WebView Canvas: %s" (error-message-string err)) nil))
-      (remhash id pending)
-      (cancel-timer timer)
-      (funcall callback nil "WebView request failed"))))
+    (if (condition-case err
+            (egfx-native-call canvas 'eval-js id script)
+          (error (message "WebView Canvas: %s" (error-message-string err)) nil))
+        id
+      (webview-canvas-cancel-eval session id "WebView request failed")
+      nil)))
 
 (defun webview-canvas-request (session method params callback)
   (webview-canvas--javascript
@@ -190,9 +220,12 @@
                    (webview-canvas--json method) (webview-canvas--json params)) callback))
 
 (defun webview-canvas--reply (session id value error)
-  (webview-canvas--javascript
-   session (format "window.webviewCanvas.reply(%d,%s,%s)"
-                   id (webview-canvas--json value) (webview-canvas--json error)) #'ignore))
+  ;; The page is the receiver of this result. No native evaluation result
+  ;; is needed, and the native bridge reserves ID zero for that case.
+  (egfx-native-call
+   (webview-canvas-session-canvas session) 'eval-js
+   (format "window.webviewCanvas.reply(%d,%s,%s)"
+           id (webview-canvas--json value) (webview-canvas--json error))))
 
 (defun webview-canvas--web-message (session json)
   (when (and (stringp json) (<= (string-bytes json) 262144))
@@ -217,10 +250,20 @@
              (unless (webview-canvas-session-closed session)
                (webview-canvas--reply session id nil (error-message-string err)))))))))))
 
+(defun webview-canvas--observe (session event)
+  (when-let* ((observe (webview-canvas-session-on-event session)))
+    (condition-case err
+        (funcall observe session event)
+      (error (display-warning 'webview-canvas (error-message-string err))))))
+
 (defun webview-canvas--event (session event)
   (unless (webview-canvas-session-closed session)
+    (webview-canvas--observe session event))
+  (unless (webview-canvas-session-closed session)
     (pcase (plist-get event :type)
-      ('web-message (webview-canvas--web-message session (plist-get event :message)))
+      ('web-message
+       (unless (webview-canvas-session-url-page session)
+         (webview-canvas--web-message session (plist-get event :message))))
       ('focus-changed
        (when-let* ((handler (webview-canvas-session-on-focus session)))
          (funcall handler session (eq (plist-get event :focused) t))))
@@ -238,26 +281,95 @@
        (when-let* ((handler (webview-canvas-session-on-error session)))
          (funcall handler session (plist-get event :message)))))))
 
+(defun webview-canvas--drain-events (session)
+  "Deliver one batch of SESSION's events, allowing input between batches."
+  (let ((deadline (+ (float-time) webview-canvas--event-batch-seconds))
+        (remaining webview-canvas--event-batch-limit))
+    ;; Keep the timer recorded during callbacks, which can enqueue new events.
+    (unwind-protect
+        (while (and (webview-canvas-session-event-head session) (> remaining 0))
+          (let ((event (pop (webview-canvas-session-event-head session))))
+            (unless (webview-canvas-session-event-head session)
+              (setf (webview-canvas-session-event-tail session) nil))
+            (condition-case err
+                (webview-canvas--event session event)
+              (error (display-warning 'webview-canvas (error-message-string err)))))
+          (cl-decf remaining)
+          (when (>= (float-time) deadline)
+            (setq remaining 0)))
+      (setf (webview-canvas-session-event-timer session)
+            (when (webview-canvas-session-event-head session)
+              (run-at-time 0.001 nil #'webview-canvas--drain-events session))))))
+
+(defun webview-canvas--enqueue-event (session event)
+  "Defer EVENT outside EGFX dispatch, preserving navigation and message order."
+  (unless (webview-canvas-session-closed session)
+    (let ((tail (webview-canvas-session-event-tail session)))
+      ;; Only adjacent resize notices can be superseded. A message or a
+      ;; navigation event may depend on the size at its position in the queue.
+      (if (and tail (eq (plist-get event :type) 'resized)
+               (eq (plist-get (car tail) :type) 'resized))
+          (setcar tail event)
+        (let ((entry (list event)))
+          (if tail (setcdr tail entry)
+            (setf (webview-canvas-session-event-head session) entry))
+          (setf (webview-canvas-session-event-tail session) entry))))
+    (unless (webview-canvas-session-event-timer session)
+      (setf (webview-canvas-session-event-timer session)
+            (run-at-time 0 nil #'webview-canvas--drain-events session)))))
+
 (defun webview-canvas-close (session &optional keep-buffer)
   (unless (webview-canvas-session-closed session)
     (setf (webview-canvas-session-closed session) t)
     (when-let* ((timer (webview-canvas-session-startup-timer session))) (cancel-timer timer))
+    (when-let* ((timer (webview-canvas-session-event-timer session))) (cancel-timer timer))
+    (setf (webview-canvas-session-event-head session) nil
+          (webview-canvas-session-event-tail session) nil
+          (webview-canvas-session-event-timer session) nil)
     (webview-canvas--unreserve session (webview-canvas-session-window session))
-    (let ((buffer (webview-canvas-session-buffer session))
-          (pending (webview-canvas-session-pending session)))
-      (maphash (lambda (_ entry) (cancel-timer (car entry))) pending)
+    (let* ((buffer (webview-canvas-session-buffer session))
+           (pending (webview-canvas-session-pending session))
+           (entries (hash-table-values pending))
+           (observe (webview-canvas-session-on-event session)))
+      (dolist (entry entries) (cancel-timer (car entry)))
       (clrhash pending)
-      (egfx-close (webview-canvas-session-canvas session))
-      (when (and (not keep-buffer) (buffer-live-p buffer)) (kill-buffer buffer)))))
+      (when-let* ((canvas (webview-canvas-session-canvas session)))
+        (egfx-close canvas))
+      (when (and (not keep-buffer) (buffer-live-p buffer)) (kill-buffer buffer))
+      (when observe
+        (webview-canvas--observe session '(:type closed))
+        (dolist (entry entries)
+          (condition-case err
+              (funcall (cdr entry) nil "WebView closed")
+            (error (display-warning 'webview-canvas (error-message-string err)))))))))
 
-(cl-defun webview-canvas-open (html &key name window presentation-buffer rows display-function (mode #'special-mode)
-                                    methods on-ready on-visible on-hidden on-focus on-error)
-  "Mount trusted HTML in WINDOW and return a `webview-canvas-session'."
-  (unless (webview-canvas-available-p (window-frame window))
-    (user-error "The native EGFX WebView is unavailable"))
-  (let* ((buffer (generate-new-buffer (or name "*WebView Canvas*")))
+(defun webview-canvas--storage-args (storage profile-directory)
+  (pcase storage
+    ('ephemeral "ephemeral=1")
+    ('persistent
+     (unless (and (stringp profile-directory) (file-name-absolute-p profile-directory)
+                  (not (file-remote-p profile-directory))
+                  (not (string-match-p "[\r\n\0]" profile-directory)))
+       (user-error "Persistent WebViews require a local profile directory"))
+     (concat "profile=" (expand-file-name profile-directory) "\nephemeral=0"))
+    (_ (user-error "Unknown WebView storage policy"))))
+
+(cl-defun webview-canvas-open (html &key url name window presentation-buffer rows display-function (mode #'special-mode)
+                                    (storage 'ephemeral) profile-directory
+                                    methods on-ready on-visible on-hidden on-focus on-error on-event)
+  "Mount trusted HTML or URL and return a `webview-canvas-session'.
+With no WINDOW, follow the displayed buffer's active window.
+DISPLAY-FUNCTION shows the buffer once. STORAGE defaults to ephemeral."
+  (unless (and (or (stringp html) (stringp url)) (not (and html url)))
+    (user-error "Supply either WebView HTML or a URL"))
+  (when (and url methods)
+    (user-error "URL applications need an origin-scoped message bridge"))
+  (let* ((storage-args (webview-canvas--storage-args storage profile-directory))
+         (configuration (current-window-configuration (window-frame (or window (selected-window)))))
+         (buffer (generate-new-buffer (or name "*WebView Canvas*")))
          (session (make-webview-canvas-session
                    :buffer buffer :presentation-buffer presentation-buffer :window window :rows rows
+                   :url-page (and url t) :follow-window (null window) :on-event on-event
                    :methods methods :on-ready on-ready :on-visible on-visible
                    :on-hidden on-hidden :on-focus on-focus :on-error on-error
                    :pending (make-hash-table :test #'eql) :next-id 0))
@@ -268,8 +380,17 @@
             (funcall mode)
             (add-hook 'kill-buffer-hook (lambda () (webview-canvas-close session t)) nil t)
             (add-hook 'change-major-mode-hook (lambda () (webview-canvas-close session t)) nil t))
-          (if display-function (funcall display-function buffer)
-            (set-window-buffer window buffer))
+          (let ((shown (if display-function (funcall display-function buffer)
+                         (or window (display-buffer buffer)))))
+            (unless (or window display-function (window-live-p shown))
+              (user-error "No window can display the WebView"))
+            (when (and window (not display-function)) (set-window-buffer window buffer))
+            (unless window
+              (setf (webview-canvas-session-window session)
+                    (if (window-live-p shown) shown (get-buffer-window buffer 'visible))))
+            (unless (and (window-live-p (webview-canvas-session-window session))
+                         (webview-canvas-available-p (window-frame (webview-canvas-session-window session))))
+              (user-error "The native EGFX WebView is unavailable in the application window")))
           (when rows
             (unless (advice-member-p #'webview-canvas--window-minimum 'window--min-size-1)
               (advice-add 'window--min-size-1 :around #'webview-canvas--window-minimum)
@@ -278,12 +399,18 @@
                          :in (list :buffer (webview-canvas-visible-buffer session)
                                    :rect-fn (lambda () (webview-canvas--geometry session)))
                          :backend 'native-container :native-renderer 'egfx-webview
-                         :native-args "ephemeral=1\napplication_shortcuts=1" :multi-window 'active-only
+                         :native-args (concat storage-args "\napplication_shortcuts=1")
+                         :multi-window 'active-only
+                         :on-resize (when on-event
+                                      (lambda (_ width height)
+                                        (webview-canvas--enqueue-event
+                                         session (list :type 'resized :width width :height height))))
                          :on-native-event (lambda (event)
-                                            (run-at-time 0 nil #'webview-canvas--event session event)))))
+                                            (webview-canvas--enqueue-event session event)))))
             (setf (webview-canvas-session-canvas session) canvas)
             (unless (and (eq (plist-get (egfx-canvas-info canvas) :backend) 'native-container)
-                         (egfx-native-call canvas 'load-html html "about:blank"))
+                         (if url (egfx-native-call canvas 'load-url url)
+                           (egfx-native-call canvas 'load-html html "about:blank")))
               (user-error "Could not load the native WebView")))
           (when (and on-ready on-error)
             (setf (webview-canvas-session-startup-timer session)
@@ -294,7 +421,9 @@
                                    (funcall on-error session "WebView startup timed out"))))))
           (setq opened t)
           session)
-      (unless opened (webview-canvas-close session)))))
+      (unless opened
+        (unwind-protect (webview-canvas-close session)
+          (set-window-configuration configuration))))))
 
 (provide 'webview-canvas)
 ;;; webview-canvas.el ends here

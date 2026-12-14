@@ -3233,6 +3233,11 @@ egfx_wv_eval_js (egfx_wv_t *wv, int64_t req_id, const char *script)
 		NSString *code = [NSString stringWithUTF8String:script];
 		if (!code)
 			return false;
+		/* Match WebKitGTK and WebView2: ID zero requests no result. */
+		if (req_id <= 0) {
+			[wv->webview evaluateJavaScript:code completionHandler:nil];
+			return true;
+		}
 		EgfxWKDelegate *del = wv->delegate;
 		[wv->webview evaluateJavaScript:code completionHandler:^(id result, NSError *error) {
 			egfx_wv_t *live = del.owner;
