@@ -6,6 +6,7 @@
 (require 'cl-lib)
 (require 'json)
 (require 'subr-x)
+(require 'face-remap)
 (require 'emacs-flutter-canvas)
 (require 'emacs-flutter-input)
 (require 'emacs-flutter-text)
@@ -15,13 +16,19 @@
 (declare-function emacs-flutter-egfx--close "emacs-flutter-egfx" ())
 
 (defconst emacs-flutter--max-message 262139)
+(defcustom emacs-flutter-mapped-frames nil
+  "Use shared pixel slots on compatible runners.
+The default uses atomic frame files. Shared slots are available for comparing
+frame transport on a particular Emacs and EGFX build."
+  :type 'boolean :group 'applications)
 (defvar emacs-flutter--sessions nil)
 (defvar emacs-flutter--reconcile-timer nil)
 (defvar-local emacs-flutter--session nil)
 
 (cl-defstruct (emacs-flutter-session (:constructor emacs-flutter--make-session))
   buffer process directory window geometry visible focused ready closed
-  methods exit-function presentation capabilities (pixel-format 'bgra8)
+  methods exit-function presentation capabilities appearance-buffer appearance frame-file
+  appearance-subscribed (pixel-format 'bgra8)
   pending (incoming (make-hash-table))
   (next-id 0) (generation 0) (sequence 0) (displayed 0) (presented-frames 0))
 
@@ -100,13 +107,35 @@ TIMEOUT is in seconds and defaults to five."
        (append (list :type "error" :id id) (emacs-flutter--failure-fields value))
      (list :type "result" :id id :value value))))
 
+(defun emacs-flutter--appearance (session)
+  "Return SESSION's Emacs typography in logical pixels."
+  (let* ((window (emacs-flutter-session-window session))
+         (frame (if (window-live-p window) (window-frame window) (selected-frame)))
+         (buffer (emacs-flutter-session-appearance-buffer session))
+         (effective (if (buffer-live-p buffer) buffer (emacs-flutter-session-buffer session)))
+         (font (and (display-graphic-p frame) (face-font 'default frame)))
+         (info (and font (font-info font frame)))
+         (size (or (and info (> (aref info 2) 0) (aref info 2))
+                   (* (face-attribute 'default :height frame t) (/ 96.0 720))))
+         (scale (with-current-buffer effective
+                  (if (bound-and-true-p text-scale-mode)
+                      (expt text-scale-mode-step text-scale-mode-amount)
+                    1.0))))
+    (list :fontFamily (face-attribute 'default :family frame t)
+          :fontSize (float size)
+          :lineHeight (max 1.0 (/ (float (frame-char-height frame)) size))
+          :textScale (float scale))))
+
 (defun emacs-flutter--answer (session id method params)
   (let* ((methods (emacs-flutter-session-methods session))
          (incoming (emacs-flutter-session-incoming session))
          (handler (alist-get method methods nil nil #'equal))
          (value (cond
                  ((equal method "host/hello")
-                  (list :version 1 :capabilities (vconcat (mapcar #'car methods))))
+                  (list :version 1 :capabilities (vconcat (mapcar #'car methods) '("host/appearance"))))
+                 ((equal method "host/appearance")
+                  (setf (emacs-flutter-session-appearance-subscribed session) t
+                        (emacs-flutter-session-appearance session) (emacs-flutter--appearance session)))
                  (handler (emacs-flutter--call-handler handler session params))
                  (t (emacs-flutter--failure
                      (emacs-flutter--error "method_not_found" "Unknown Emacs capability"))))))
@@ -152,19 +181,23 @@ TIMEOUT is in seconds and defaults to five."
        (> sequence (emacs-flutter-session-sequence session))
        (equal (list width height) (cl-subseq (emacs-flutter-session-geometry session) 0 2))))
 
-(defun emacs-flutter--present (session sequence generation width height)
+(defun emacs-flutter--present (session sequence generation width height &optional slot)
   (when (emacs-flutter--accept-frame-p session sequence generation width height)
     (let* ((directory (emacs-flutter-session-directory session))
-           (file (expand-file-name (format "frame-%d.argb" generation) directory))
+           (file (expand-file-name (format "frame-%d%s.argb" generation
+                                          (if slot (concat "-" slot) "")) directory))
            (attributes (file-attributes file))
            (scale (/ 1.0 (nth 2 (emacs-flutter-session-geometry session)))))
       (when (and attributes (= (file-attribute-size attributes) (* width height 4))
                  (emacs-flutter-egfx-present session file width height scale))
         (unless (= generation (emacs-flutter-session-displayed session))
-          (dolist (old (directory-files directory t "^frame-[0-9]+\\.argb$"))
-            (unless (equal old file) (delete-file old))))
+          (dolist (old (directory-files directory t "^frame-[0-9]+\\(?:-[ab]\\)?\\.argb$"))
+            (unless (string-match-p (format "\\`frame-%d\\(?:-[ab]\\)?\\.argb\\'" generation)
+                                    (file-name-nondirectory old))
+              (delete-file old))))
         (setf (emacs-flutter-session-sequence session) sequence
-              (emacs-flutter-session-displayed session) generation)
+              (emacs-flutter-session-displayed session) generation
+              (emacs-flutter-session-frame-file session) file)
         (cl-incf (emacs-flutter-session-presented-frames session))))))
 
 (defun emacs-flutter--receive-line (session line)
@@ -174,6 +207,9 @@ TIMEOUT is in seconds and defaults to five."
    ((equal line "READY 1")
     (setf (emacs-flutter-session-ready session) t)
     (emacs-flutter--send session "FRAME-CREDIT 1")
+    (when (and emacs-flutter-mapped-frames
+               (member "FRAME-MMAP" (emacs-flutter-session-capabilities session)))
+      (emacs-flutter--send session "FRAME-MMAP 1"))
     (when (member "RGBA8" (emacs-flutter-session-capabilities session))
       (setf (emacs-flutter-session-pixel-format session) 'rgba8)
       (emacs-flutter--send session "PIXEL-FORMAT RGBA8"))
@@ -182,10 +218,11 @@ TIMEOUT is in seconds and defaults to five."
     (emacs-flutter--receive-rpc session (substring line 4)))
    ((string-prefix-p "TEXTINPUT " line)
     (emacs-flutter--text-receive (substring line 10)))
-   ((string-match "\\`FRAME \\([0-9]+\\) \\([0-9]+\\) \\([0-9]+\\) \\([0-9]+\\)\\'" line)
-    (let ((frame (mapcar (lambda (group) (string-to-number (match-string group line))) '(1 2 3 4))))
+   ((string-match "\\`FRAME \\([0-9]+\\) \\([0-9]+\\) \\([0-9]+\\) \\([0-9]+\\)\\(?: \\([ab]\\)\\)?\\'" line)
+    (let ((frame (mapcar (lambda (group) (string-to-number (match-string group line))) '(1 2 3 4)))
+          (slot (match-string 5 line)))
       (unwind-protect
-          (apply #'emacs-flutter--present session frame)
+          (apply #'emacs-flutter--present session (append frame (when slot (list slot))))
         (emacs-flutter--send session (format "FRAME-ACK %d" (car frame))))))))
 
 (defun emacs-flutter--process-filter (process output)
@@ -243,7 +280,12 @@ TIMEOUT is in seconds and defaults to five."
           (setf (emacs-flutter-session-geometry session) geometry)
           (emacs-flutter--send session (apply #'format "SIZE %d %d %d %.4f"
                                              (cl-incf (emacs-flutter-session-generation session))
-                                             geometry)))))
+                                             geometry))))
+      (when (emacs-flutter-session-appearance-subscribed session)
+        (let ((appearance (emacs-flutter--appearance session)))
+          (unless (equal appearance (emacs-flutter-session-appearance session))
+            (setf (emacs-flutter-session-appearance session) appearance)
+            (emacs-flutter-request session "host/appearance-changed" appearance #'ignore)))))
     (let ((focused (and window (eq window (selected-window))
                         (not (eq nil (frame-focus-state (window-frame window)))))))
       (unless (eq focused (emacs-flutter-session-focused session))
@@ -296,6 +338,8 @@ TIMEOUT is in seconds and defaults to five."
     (unless emacs-flutter--sessions
       (remove-hook 'window-state-change-functions #'emacs-flutter--queue-reconcile)
       (remove-hook 'window-selection-change-functions #'emacs-flutter--queue-reconcile)
+      (remove-hook 'after-setting-font-hook #'emacs-flutter--queue-reconcile)
+      (remove-hook 'text-scale-mode-hook #'emacs-flutter--queue-reconcile)
       (remove-function after-focus-change-function #'emacs-flutter--queue-reconcile)
       (when emacs-flutter--reconcile-timer
         (cancel-timer emacs-flutter--reconcile-timer)
@@ -460,12 +504,13 @@ for Control (1), Shift (2), Alt (4), and Command (8)."
   (add-hook 'window-size-change-functions #'emacs-flutter--queue-reconcile nil t))
 
 (cl-defun emacs-flutter-open (&key runner assets icu (name "*Flutter*") methods window
-                                  display-function exit-function)
+                                  display-function exit-function appearance-buffer)
   "Open a Flutter app and return its session.
 RUNNER, ASSETS and ICU are paths to a matching host, debug asset directory
 and ICU data. METHODS is an alist of method names to functions of
 (SESSION PARAMS), returning a JSON-compatible value or a deferred action.
 DISPLAY-FUNCTION, if supplied, receives the newly created buffer and displays it.
+APPEARANCE-BUFFER, if supplied, supplies local text scaling for this app.
 EXIT-FUNCTION, if supplied, receives (SESSION STATUS) after an unexpected host
 exit.  It can keep the buffer by returning non-nil.
 EGFX presents frames through its GPU backend or Emacs Canvas fallback."
@@ -482,6 +527,7 @@ EGFX presents frames through its GPU backend or Emacs Canvas fallback."
          (directory (make-temp-file "emacs-flutter-" t))
          (session (emacs-flutter--make-session :buffer buffer :directory directory
                                              :methods methods :exit-function exit-function
+                                             :appearance-buffer appearance-buffer
                                              :pending (make-hash-table))))
     (condition-case err
         (progn
@@ -499,6 +545,8 @@ EGFX presents frames through its GPU backend or Emacs Canvas fallback."
           (push session emacs-flutter--sessions)
           (add-hook 'window-state-change-functions #'emacs-flutter--queue-reconcile)
           (add-hook 'window-selection-change-functions #'emacs-flutter--queue-reconcile)
+          (add-hook 'after-setting-font-hook #'emacs-flutter--queue-reconcile)
+          (add-hook 'text-scale-mode-hook #'emacs-flutter--queue-reconcile)
           (add-function :after after-focus-change-function #'emacs-flutter--queue-reconcile)
           (cond (display-function (funcall display-function buffer))
                 ((window-live-p window) (set-window-buffer window buffer))

@@ -5,6 +5,38 @@ import 'package:flutter/services.dart';
 
 typedef EmacsMethod = FutureOr<Object?> Function(Object? params);
 
+/// Typography from the Emacs frame and the session's associated text buffer.
+class EmacsAppearance {
+  const EmacsAppearance({
+    required this.fontFamily,
+    required this.fontSize,
+    required this.lineHeight,
+    required this.textScale,
+  });
+
+  final String fontFamily;
+  final double fontSize;
+  final double lineHeight;
+  final double textScale;
+
+  static EmacsAppearance? fromMessage(Object? value) {
+    if (value is! Map) return null;
+    final family = value['fontFamily'];
+    final size = value['fontSize'];
+    final height = value['lineHeight'];
+    final scale = value['textScale'];
+    if (family is! String || size is! num || height is! num || scale is! num) {
+      return null;
+    }
+    return EmacsAppearance(
+      fontFamily: family,
+      fontSize: size.toDouble(),
+      lineHeight: height.toDouble(),
+      textScale: scale.toDouble(),
+    );
+  }
+}
+
 class EmacsHostError implements Exception {
   const EmacsHostError(this.code, this.message);
 
@@ -34,13 +66,27 @@ class _Pending {
 /// Expose only the app methods you want Emacs to invoke. The app can also run
 /// with an ordinary Flutter runner and handle a missing host independently.
 class EmacsHost {
-  EmacsHost({Map<String, EmacsMethod> methods = const {}})
+  EmacsHost({
+    Map<String, EmacsMethod> methods = const {},
+    void Function(EmacsAppearance)? onAppearance,
+  })
       : _methods = Map.of(methods) {
     if (_active != null) {
       throw const EmacsHostError('already_open', 'The isolate has an active Emacs bridge');
     }
     _channel.setMessageHandler(_receive);
     _active = this;
+    if (onAppearance != null) {
+      void update(Object? value) {
+        final appearance = EmacsAppearance.fromMessage(value);
+        if (!_closed && appearance != null) onAppearance(appearance);
+      }
+      _methods['host/appearance-changed'] = (value) {
+        update(value);
+        return null;
+      };
+      unawaited(call('host/appearance').then(update, onError: (Object _) {}));
+    }
   }
 
   static EmacsHost? _active;

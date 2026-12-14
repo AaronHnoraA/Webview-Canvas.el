@@ -17,6 +17,15 @@ frame while Emacs handles it. Emacs sends `FRAME-ACK sequence` after accepting
 or dropping a frame. A visibility or viewport change releases the old credit.
 Older runners ignore these optional commands.
 
+`FRAME-MMAP` advertises a pair of shared raster buffers. After enabling
+frame credit and before the first `SIZE`, Emacs may send `FRAME-MMAP 1`.
+Each published line then carries a slot suffix, `FRAME sequence generation
+width height slot`, with `a` or `b` naming `frame-generation-slot.argb`.
+The runner renders into the other slot until it receives the ACK. This
+keeps the published pixels stable while Emacs reads them and avoids
+writing and renaming a fresh file for every frame. Allocation failure
+falls back to the atomic file format.
+
 `CAPABILITIES` advertises optional features. After observing `RGBA8`, a
 protocol client can request the Engine's unconverted RGBA bytes using
 `PIXEL-FORMAT RGBA8` before the first `SIZE`. The EGFX host requests RGBA
@@ -41,6 +50,11 @@ and a `type` of `request`, `result`, `error` or `cancel`. The JSON
 limit is 262139 UTF-8 bytes. Requests include `method` and `params`,
 results include `value`, and errors include `code` and `message`.
 `host/hello` returns the protocol version and Emacs method names.
+`host/appearance` subscribes the bridge to the window's typography and
+returns `fontFamily`, `fontSize` in logical pixels, a `lineHeight` ratio, and
+`textScale`. Emacs invokes `host/appearance-changed` with the same fields
+when they change. An app with a paired text editor can set
+`:appearance-buffer` when opening its session to use that buffer's scale.
 
 A bridge accepts functions registered by the application. Calls are
 asynchronous between processes. Emacs handlers run on the Elisp thread and

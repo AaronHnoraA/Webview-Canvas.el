@@ -10,7 +10,7 @@ import tempfile
 import time
 
 
-def run(bundle, rgba=False):
+def run(bundle, rgba=False, mapped=False):
     with tempfile.TemporaryDirectory() as directory:
         frame_dir = Path(directory)
         icu = bundle / "FlutterEmbedder.framework/Resources/icudtl.dat"
@@ -19,7 +19,7 @@ def run(bundle, rgba=False):
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         )
         try:
-            check(process, frame_dir, rgba)
+            check(process, frame_dir, rgba, mapped)
             process.stdin.close()
             assert process.wait(timeout=5) == 0
         finally:
@@ -28,7 +28,7 @@ def run(bundle, rgba=False):
                 process.wait(timeout=5)
 
 
-def check(process, frame_dir, rgba):
+def check(process, frame_dir, rgba, mapped):
     pending = bytearray()
     lines = []
     selector = selectors.DefaultSelector()
@@ -68,12 +68,24 @@ def check(process, frame_dir, rgba):
     if rgba:
         send("PIXEL-FORMAT RGBA8")
     send("FRAME-CREDIT 1")
+    if mapped:
+        send("FRAME-MMAP 1")
     send("VISIBLE 1")
     send("SIZE 1 519 331 1")
     send("FOCUS 1")
-    first_frame = wait(lambda line: line.startswith("FRAME ") and line.endswith(" 1 519 331"))
+    def frame_at(generation, width, height):
+        return wait(lambda line: line.startswith("FRAME ") and
+                    line.split()[2:5] == [str(generation), str(width), str(height)])
+
+    def frame_path(line):
+        parts = line.split()
+        slot = "-" + parts[5] if mapped else ""
+        return frame_dir / f"frame-{parts[2]}{slot}.argb"
+
+    first_frame = frame_at(1, 519, 331)
     sequence = int(first_frame.split()[1])
-    frame_file = frame_dir / "frame-1.argb"
+    frame_file = frame_path(first_frame)
+    frozen = frame_file.read_bytes() if mapped else None
     assert frame_file.stat().st_size == 519 * 331 * 4
     with frame_file.open("rb") as frame:
         frame.seek((3 * 519 + 3) * 4)
@@ -96,8 +108,12 @@ def check(process, frame_dir, rgba):
     rpc({"type": "request", "id": 203, "method": "counter/get", "params": None})
     assert reply(203)["value"] == 2
     assert sum(line.startswith("FRAME ") for line in lines) == 1
+    if mapped:
+        assert frame_file.read_bytes() == frozen, "Pending frame was overwritten before ACK"
     send(f"FRAME-ACK {sequence}")
-    wait(lambda line: line.startswith("FRAME ") and int(line.split()[1]) > sequence)
+    second_frame = wait(lambda line: line.startswith("FRAME ") and int(line.split()[1]) > sequence)
+    if mapped:
+        assert frame_path(second_frame) != frame_file
     send("POINTER down 1 8 12")
     send("POINTER move 1 12 18")
     send("POINTER up 1 12 18")
@@ -131,18 +147,18 @@ def check(process, frame_dir, rgba):
     send("VISIBLE 0")
     send("VISIBLE 1")
     send("SIZE 2 1038 662 2")
-    wait(lambda line: line.startswith("FRAME ") and line.endswith(" 2 1038 662"))
-    assert (frame_dir / "frame-2.argb").stat().st_size == 1038 * 662 * 4
+    assert frame_path(frame_at(2, 1038, 662)).stat().st_size == 1038 * 662 * 4
     rpc({"type": "request", "id": 201, "method": "counter/get", "params": None})
     assert reply(201)["value"] == 2
     rpc({"type": "request", "id": 202, "method": "not_registered", "params": None})
     assert reply(202)["code"] == "method_not_found"
     send("SIZE 3 1038 662 2")
-    wait(lambda line: line.startswith("FRAME ") and line.endswith(" 3 1038 662"))
+    frame_at(3, 1038, 662)
 
 
 if __name__ == "__main__":
     bundle = Path(sys.argv[1]).resolve()
     run(bundle)
     run(bundle, rgba=True)
+    run(bundle, rgba=True, mapped=True)
     print("Flutter host BGRA/RGBA frames, frame credit, Retina, input, visibility and RPC passed.")

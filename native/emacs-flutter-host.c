@@ -9,10 +9,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 static pthread_mutex_t guard = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t *frame, *snapshot;
 static size_t width, height;
+static char frame_slot, snapshot_slot;
 static double pixel_ratio;
 static unsigned int generation, frames;
 static bool ready, visible;
@@ -29,6 +31,7 @@ struct host {
   char line[262144];
   size_t used;
   bool frame_credit;
+  bool mapped_frames;
   bool rgba_frames;
   bool pointer_down;
   int pointer_button;
@@ -55,11 +58,52 @@ static bool present(void *data, const void *pixels, size_t stride, size_t rows) 
   return true;
 }
 
-static bool resize(FlutterEngine engine, unsigned int next, size_t w, size_t h, double ratio) {
+static uint8_t *map_slot(const char *directory, unsigned int gen, char slot, size_t bytes) {
+  char filename[PATH_MAX];
+  if (snprintf(filename, sizeof(filename), "%s/frame-%u-%c.argb", directory, gen, slot) >= (int)sizeof(filename))
+    return NULL;
+  const int fd = open(filename, O_RDWR | O_CREAT | O_EXCL, 0600);
+  if (fd < 0)
+    return NULL;
+  void *mapping = ftruncate(fd, (off_t)bytes) == 0
+               ? mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) : MAP_FAILED;
+  close(fd);
+  if (mapping == MAP_FAILED) {
+    unlink(filename);
+    return NULL;
+  }
+  return mapping;
+}
+
+static void release_pixels(uint8_t *pixels, char slot, size_t bytes) {
+  if (slot)
+    munmap(pixels, bytes);
+  else
+    free(pixels);
+}
+
+static bool resize(struct host *host, unsigned int next, size_t w, size_t h, double ratio) {
   if (next <= generation || !w || !h || w > 16384 || h > 16384 || w * h > 64 * 1024 * 1024 || !(ratio >= 1.0 && ratio <= 8.0))
     return true;
-  uint8_t *next_frame = malloc(w * h * 4);
-  uint8_t *next_snapshot = malloc(w * h * 4);
+  const size_t bytes = w * h * 4;
+  char next_slot = 0;
+  uint8_t *next_frame = NULL;
+  uint8_t *next_snapshot = NULL;
+  if (host->mapped_frames && host->frame_credit) {
+    next_frame = map_slot(host->directory, next, 'a', bytes);
+    next_snapshot = map_slot(host->directory, next, 'b', bytes);
+    if (next_frame && next_snapshot) {
+      next_slot = 'a';
+    } else {
+      if (next_frame) munmap(next_frame, bytes);
+      if (next_snapshot) munmap(next_snapshot, bytes);
+      next_frame = next_snapshot = NULL;
+    }
+  }
+  if (!next_slot) {
+    next_frame = malloc(bytes);
+    next_snapshot = malloc(bytes);
+  }
   if (!next_frame || !next_snapshot) {
     free(next_frame);
     free(next_snapshot);
@@ -68,24 +112,27 @@ static bool resize(FlutterEngine engine, unsigned int next, size_t w, size_t h, 
 
   pthread_mutex_lock(&guard);
   const bool same_viewport = w == width && h == height && ratio == pixel_ratio;
-  free(frame);
+  const size_t previous_bytes = width * height * 4;
+  release_pixels(frame, frame_slot, previous_bytes);
   frame = next_frame;
+  frame_slot = next_slot;
   width = w;
   height = h;
   pixel_ratio = ratio;
   generation = next;
   ready = false;
   pthread_mutex_unlock(&guard);
-  free(snapshot);
+  release_pixels(snapshot, snapshot_slot, previous_bytes);
   snapshot = next_snapshot;
+  snapshot_slot = next_slot ? 'b' : 0;
 
   const FlutterWindowMetricsEvent metrics = {
     .struct_size = sizeof(FlutterWindowMetricsEvent),
     .width = w, .height = h, .pixel_ratio = ratio,
   };
-  if (FlutterEngineSendWindowMetricsEvent(engine, &metrics) != kSuccess)
+  if (FlutterEngineSendWindowMetricsEvent(host->engine, &metrics) != kSuccess)
     return false;
-  return !same_viewport || FlutterEngineScheduleFrame(engine) == kSuccess;
+  return !same_viewport || FlutterEngineScheduleFrame(host->engine) == kSuccess;
 }
 
 static bool click(FlutterEngine engine, double x, double y) {
@@ -114,6 +161,9 @@ static bool publish(const char *directory, unsigned int *seen, bool rgba_frames)
     uint8_t *swap = snapshot;
     snapshot = frame;
     frame = swap;
+    const char swap_slot = snapshot_slot;
+    snapshot_slot = frame_slot;
+    frame_slot = swap_slot;
     ready = false;
   }
   pthread_mutex_unlock(&guard);
@@ -128,6 +178,12 @@ static bool publish(const char *directory, unsigned int *seen, bool rgba_frames)
       pixels[i] = pixels[i + 2];
       pixels[i + 2] = red;
     }
+  }
+  if (snapshot_slot) {
+    *seen = serial;
+    printf("FRAME %u %u %zu %zu %c\n", serial, generation, width, height, snapshot_slot);
+    fflush(stdout);
+    return true;
   }
 
   char staging[PATH_MAX], destination[PATH_MAX];
@@ -317,11 +373,16 @@ static bool command(struct host *host) {
     return true;
   }
   if (sscanf(host->line, "FRAME-CREDIT %d", &show) == 1) {
+    if (!show && host->mapped_frames) return true;
     host->frame_credit = show != 0;
     if (!host->frame_credit) {
       host->awaiting = 0;
       CFRunLoopSourceSignal(host->redraw);
     }
+    return true;
+  }
+  if (strcmp(host->line, "FRAME-MMAP 1") == 0 && !generation) {
+    host->mapped_frames = host->frame_credit;
     return true;
   }
   if (sscanf(host->line, "FRAME-ACK %u", &next) == 1) {
@@ -343,7 +404,7 @@ static bool command(struct host *host) {
         !pointer(host, "cancel", host->pointer_button, host->pointer_x, host->pointer_y))
       return false;
     if (next > generation) host->awaiting = 0;
-    return resize(host->engine, next, w, h, a);
+    return resize(host, next, w, h, a);
   }
   if (sscanf(host->line, "FOCUS %d", &show) == 1) {
     if (!show && host->pointer_down &&
@@ -440,7 +501,7 @@ int main(int argc, char **argv) {
     CFRunLoopAddSource(host.loop, host.redraw, kCFRunLoopDefaultMode);
     CFRunLoopAddSource(host.loop, input_source, kCFRunLoopDefaultMode);
     CFFileDescriptorEnableCallBacks(input, kCFFileDescriptorReadCallBack);
-    puts("CAPABILITIES RGBA8 POINTER TEXTINPUT KEY-MOD");
+    puts("CAPABILITIES RGBA8 POINTER TEXTINPUT KEY-MOD FRAME-MMAP");
     puts("READY 1");
     fflush(stdout);
     CFRunLoopRun();
@@ -452,7 +513,7 @@ int main(int argc, char **argv) {
   CFRelease(input_source);
   CFRelease(input);
   CFRelease(host.redraw);
-  free(frame);
-  free(snapshot);
+  release_pixels(frame, frame_slot, width * height * 4);
+  release_pixels(snapshot, snapshot_slot, width * height * 4);
   return result == kSuccess && host.success ? 0 : 1;
 }
