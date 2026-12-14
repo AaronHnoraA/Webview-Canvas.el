@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 """Exercise the presented frame, resize, and RPC using a built Counter bundle."""
+import argparse
 import json
 import os
 from pathlib import Path
 import selectors
 import subprocess
-import sys
 import tempfile
 import time
 
 
-def run(bundle, rgba=False, mapped=False):
+def run(bundle, rgba=False, mapped=False, metal=False):
     with tempfile.TemporaryDirectory() as directory:
         frame_dir = Path(directory)
         icu = bundle / "FlutterEmbedder.framework/Resources/icudtl.dat"
+        env = dict(os.environ)
+        if metal:
+            env.pop("EMACS_FLUTTER_SOFTWARE", None)
+        else:
+            env["EMACS_FLUTTER_SOFTWARE"] = "1"
         process = subprocess.Popen(
             [bundle / "emacs-flutter-host", bundle / "assets", icu, frame_dir],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            env=env,
         )
         try:
-            check(process, frame_dir, rgba, mapped)
+            check(process, frame_dir, rgba, mapped, metal)
             process.stdin.close()
             assert process.wait(timeout=5) == 0
         finally:
@@ -28,7 +34,7 @@ def run(bundle, rgba=False, mapped=False):
                 process.wait(timeout=5)
 
 
-def check(process, frame_dir, rgba, mapped):
+def check(process, frame_dir, rgba, mapped, metal):
     pending = bytearray()
     lines = []
     selector = selectors.DefaultSelector()
@@ -56,14 +62,15 @@ def check(process, frame_dir, rgba, mapped):
                     line, rest = pending.split(b"\n", 1)
                     lines.append(line.decode())
                     pending[:] = rest
-        raise AssertionError(f"Expected protocol event, received: {lines!r}")
+        raise AssertionError(f"Expected protocol event, received: {lines[-24:]!r}")
 
     def reply(id):
         return json.loads(wait(
             lambda line: line.startswith("RPC ") and json.loads(line[4:]).get("id") == id
         )[4:])
 
-    wait(lambda line: line.startswith("CAPABILITIES ") and "RGBA8" in line.split())
+    capability = "METAL" if metal else "RGBA8"
+    wait(lambda line: line.startswith("CAPABILITIES ") and capability in line.split())
     wait(lambda line: line == "READY 1")
     if rgba:
         send("PIXEL-FORMAT RGBA8")
@@ -83,6 +90,8 @@ def check(process, frame_dir, rgba, mapped):
         return frame_dir / f"frame-{parts[2]}{slot}.argb"
 
     first_frame = frame_at(1, 519, 331)
+    if metal and mapped:
+        wait(lambda line: line == "TRANSFER METAL-BLIT")
     sequence = int(first_frame.split()[1])
     frame_file = frame_path(first_frame)
     frozen = frame_file.read_bytes() if mapped else None
@@ -153,12 +162,32 @@ def check(process, frame_dir, rgba, mapped):
     rpc({"type": "request", "id": 202, "method": "not_registered", "params": None})
     assert reply(202)["code"] == "method_not_found"
     send("SIZE 3 1038 662 2")
-    frame_at(3, 1038, 662)
+    third_frame = frame_at(3, 1038, 662)
+    third_path = frame_path(third_frame)
+    assert third_path.is_file()
+    assert "FRAME-RELEASE" in wait(lambda line: line.startswith("CAPABILITIES ")).split()
+    send("VISIBLE 0 RELEASE")
+    rpc({"type": "request", "id": 205, "method": "counter/get", "params": None})
+    assert reply(205)["value"] == 2
+    assert not third_path.exists(), "The suspended viewport still owns its frame file"
+    send("VISIBLE 1")
+    send("SIZE 4 1038 662 2")
+    restored = frame_path(frame_at(4, 1038, 662))
+    assert restored.stat().st_size == 1038 * 662 * 4
+    rpc({"type": "request", "id": 206, "method": "counter/get", "params": None})
+    assert reply(206)["value"] == 2
 
 
 if __name__ == "__main__":
-    bundle = Path(sys.argv[1]).resolve()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bundle", type=Path)
+    parser.add_argument("--metal", action="store_true",
+                        help="also test Metal from a macOS graphical login session")
+    args = parser.parse_args()
+    bundle = args.bundle.resolve()
     run(bundle)
     run(bundle, rgba=True)
     run(bundle, rgba=True, mapped=True)
-    print("Flutter host BGRA/RGBA frames, frame credit, Retina, input, visibility and RPC passed.")
+    if args.metal:
+        run(bundle, mapped=True, metal=True)
+    print("Flutter frames, frame credit, Retina, input, visibility and RPC passed.")

@@ -49,8 +49,8 @@ ditto -x -k "$work/embedder.zip" "$framework"
 lipo "$framework/FlutterEmbedder" -verify_arch arm64
 xcrun clang -arch arm64 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations \
   -I "$framework/Headers" -F "$stage" -framework FlutterEmbedder \
-  -framework CoreFoundation -Wl,-rpath,@loader_path \
-  "$root/native/emacs-flutter-host.c" -o "$stage/emacs-flutter-host"
+  -fobjc-arc -framework CoreFoundation -framework Foundation -framework Metal -Wl,-rpath,@loader_path \
+  "$root/native/emacs-flutter-host.m" -o "$stage/emacs-flutter-host"
 
 cd "$root/examples/counter"
 "$flutter" build bundle --debug --asset-dir="$stage/assets"

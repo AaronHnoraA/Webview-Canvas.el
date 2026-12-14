@@ -5,9 +5,10 @@ Flutter handles layout, rendering and widget state. Emacs manages windows
 and commands, with an asynchronous channel between Dart and Elisp.
 
 The current preview targets Apple Silicon macOS, graphical GNU Emacs 32 with
-[EGFX 0.2.1](https://github.com/emacs-gfx/egfx), and the pinned Flutter 3.50.3 debug
-Embedder. Flutter rasterizes the frame, and EGFX presents it through its native
-GPU canvas or the Emacs 32 Native Canvas fallback.
+[EGFX 0.2.1](https://github.com/emacs-gfx/egfx), and the pinned Flutter 3.50.3
+engine. Flutter rasterizes with Impeller and Metal when a Metal device is
+available. EGFX presents the resulting BGRA frames through its native GPU
+canvas or the Emacs 32 Native Canvas fallback.
 
 ## Try the Counter
 
@@ -35,6 +36,9 @@ to see the Flutter viewport adapt. Press `q` to close the session.
 Add the `lisp/` directory to `load-path` and require `emacs-flutter`.
 Build your Flutter app's debug assets using the same Flutter SDK. Supply the
 host executable, the generated assets directory and the framework's ICU file.
+For a release bundle, build the host with `EMACS_FLUTTER_AOT`, place the
+matching `FlutterMacOS.framework` next to it, and put the Flutter AOT ELF
+snapshot at `app_elf_snapshot.so` inside the assets directory.
 
 ```elisp
 (require 'emacs-flutter)
@@ -60,6 +64,11 @@ With a current runner, a focused Flutter text field takes text input while
 Emacs keeps its global command keys. `C-y` pastes, `M-w` copies the field's
 selection, and `C-c C-e` edits the field in an Emacs minibuffer with the
 active input method.
+
+The host uses a pair of shared frame slots with current Emacs clients. It
+coalesces new Metal frames while waiting for an acknowledgement. Set
+`EMACS_FLUTTER_SOFTWARE=1` in the host environment to exercise software
+rasterization.
 
 EGFX uses its native GPU backend when available and falls back to its
 `emacs-canvas` backend. The fallback requires EGFX's native module built with

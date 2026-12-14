@@ -9,12 +9,14 @@ typedef EmacsMethod = FutureOr<Object?> Function(Object? params);
 class EmacsAppearance {
   const EmacsAppearance({
     required this.fontFamily,
+    this.fontFamilyFallback = const [],
     required this.fontSize,
     required this.lineHeight,
     required this.textScale,
   });
 
   final String fontFamily;
+  final List<String> fontFamilyFallback;
   final double fontSize;
   final double lineHeight;
   final double textScale;
@@ -22,6 +24,7 @@ class EmacsAppearance {
   static EmacsAppearance? fromMessage(Object? value) {
     if (value is! Map) return null;
     final family = value['fontFamily'];
+    final fallback = value['fontFamilyFallback'];
     final size = value['fontSize'];
     final height = value['lineHeight'];
     final scale = value['textScale'];
@@ -30,6 +33,9 @@ class EmacsAppearance {
     }
     return EmacsAppearance(
       fontFamily: family,
+      fontFamilyFallback: fallback is List
+          ? List.unmodifiable(fallback.whereType<String>())
+          : const [],
       fontSize: size.toDouble(),
       lineHeight: height.toDouble(),
       textScale: scale.toDouble(),

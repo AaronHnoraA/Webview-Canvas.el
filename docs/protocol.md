@@ -1,7 +1,7 @@
 # Host protocol
 
 A session owns one Engine sidecar, a Canvas buffer, and a directory of frame
-files. Frames are published atomically in native-endian ARGB32. They carry a
+files. Frames use native-endian ARGB32 by default. They carry a
 viewport generation and a sequence number. Emacs publishes frames for the
 current visible generation and requests the Cocoa window's physical pixel
 size and device pixel ratio. Both sides drop obsolete frames.
@@ -17,14 +17,28 @@ frame while Emacs handles it. Emacs sends `FRAME-ACK sequence` after accepting
 or dropping a frame. A visibility or viewport change releases the old credit.
 Older runners ignore these optional commands.
 
+`FRAME-RELEASE` advertises support for `VISIBLE 0 RELEASE`. This command
+suspends presentation and releases the viewport's mapped files and render
+buffers while keeping the Engine, Flutter widget state, and RPC channel
+alive. To resume, send `VISIBLE 1` followed by `SIZE` with a fresh
+generation even when the dimensions are unchanged.
+
 `FRAME-MMAP` advertises a pair of shared raster buffers. After enabling
 frame credit and before the first `SIZE`, Emacs may send `FRAME-MMAP 1`.
 Each published line then carries a slot suffix, `FRAME sequence generation
 width height slot`, with `a` or `b` naming `frame-generation-slot.argb`.
-The runner renders into the other slot until it receives the ACK. This
-keeps the published pixels stable while Emacs reads them and avoids
-writing and renaming a fresh file for every frame. Allocation failure
-falls back to the atomic file format.
+The published slot remains stable until Emacs acknowledges it. The Metal
+runner keeps the newest rendered texture while it waits for the ACK and
+then transfers that texture to the other slot. The software runner may
+write unacknowledged updates to the other slot. Both paths avoid writing
+and renaming a fresh file for every frame. Allocation failure falls back
+to the atomic file format.
+
+`METAL` indicates GPU rasterization and a BGRA transport. Emacs negotiates
+shared slots by default with these runners. `TRANSFER METAL-BLIT` reports
+the first completed GPU copy to a mapped slot. A compatible EGFX Metal
+backend can copy that slot directly to its sampled texture. Its upload
+must finish reading the slot before Emacs sends the ACK.
 
 `CAPABILITIES` advertises optional features. After observing `RGBA8`, a
 protocol client can request the Engine's unconverted RGBA bytes using
@@ -52,9 +66,11 @@ results include `value`, and errors include `code` and `message`.
 `host/hello` returns the protocol version and Emacs method names.
 `host/appearance` subscribes the bridge to the window's typography and
 returns `fontFamily`, `fontSize` in logical pixels, a `lineHeight` ratio, and
-`textScale`. Emacs invokes `host/appearance-changed` with the same fields
-when they change. An app with a paired text editor can set
-`:appearance-buffer` when opening its session to use that buffer's scale.
+`textScale`. The optional `fontFamilyFallback` array carries the distinct
+font Emacs resolves for a representative Han character. Emacs invokes
+`host/appearance-changed` with the same fields when they change. An app
+with a paired text editor can pass `:appearance-buffer` to use its scale
+and prefer its visible window for resolving the Han font.
 
 A bridge accepts functions registered by the application. Calls are
 asynchronous between processes. Emacs handlers run on the Elisp thread and
