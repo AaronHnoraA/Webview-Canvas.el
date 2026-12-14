@@ -247,6 +247,7 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 	bool structured = (strncmp(init_args, "profile=", 8) == 0
 	                   || strncmp(init_args, "download_dir=", 13) == 0
 	                   || strncmp(init_args, "file_chooser=", 13) == 0
+	                   || strncmp(init_args, "application_shortcuts=", 22) == 0
 	                   || strncmp(init_args, "ephemeral=", 10) == 0
 	                   || strncmp(init_args, "user_agent=", 11) == 0
 	                   || strncmp(init_args, "proxy=", 6) == 0
@@ -255,6 +256,7 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 	                   || strstr(init_args, "\nprofile=") != NULL
 	                   || strstr(init_args, "\ndownload_dir=") != NULL
 	                   || strstr(init_args, "\nfile_chooser=") != NULL
+	                   || strstr(init_args, "\napplication_shortcuts=") != NULL
 	                   || strstr(init_args, "\nephemeral=") != NULL
 	                   || strstr(init_args, "\nuser_agent=") != NULL
 	                   || strstr(init_args, "\nproxy=") != NULL
@@ -287,6 +289,9 @@ parse_init_args (const char *init_args, egfx_wv_config_t *out,
 			if ((len - 10 == 1 && p[10] == '1')
 			    || (len - 10 == 4 && strncmp(p + 10, "true", 4) == 0))
 				out->ephemeral = true;
+		} else if (len == sizeof("application_shortcuts=1") - 1
+		           && memcmp(p, "application_shortcuts=1", len) == 0) {
+			out->application_shortcuts = true;
 		} else if (len > 11 && strncmp(p, "user_agent=", 11) == 0) {
 			size_t vlen = len - 11;
 			if (vlen >= ua_cap) vlen = ua_cap - 1;
@@ -849,6 +854,16 @@ wv_prov_call (void *user, const char *method,
 	if (strcmp(method, "focus") == 0) {
 		bool web_p = nargs >= 1 ? val_to_bool(&args[0]) : true;
 		*out_result = mk_bool(egfx_wv_focus(p->wv, web_p));
+		return true;
+	}
+
+	if (strcmp(method, "set-application-shortcuts") == 0) {
+#ifdef __APPLE__
+		*out_result = mk_bool(egfx_wv_set_application_shortcuts(
+			p->wv, nargs && val_to_bool(&args[0])));
+#else
+		*out_result = mk_bool(true);
+#endif
 		return true;
 	}
 

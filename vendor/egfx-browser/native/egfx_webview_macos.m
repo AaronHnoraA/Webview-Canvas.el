@@ -580,6 +580,7 @@ static void egfx_wv_emit_download (egfx_wv_t *wv, EgfxWKDownloadItem *item,
 @property (nonatomic, assign) egfx_wv_t *owner;
 @property (nonatomic, unsafe_unretained) NSWindow *observedWindow;
 @property (nonatomic, assign) BOOL observingWindow;
+@property (nonatomic, assign) BOOL applicationShortcuts;
 - (BOOL)egfxIsFocusedInWindow;
 - (BOOL)egfxInStandaloneHost;
 - (BOOL)egfxInExternalFullscreen;
@@ -1384,6 +1385,44 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 	}
 }
 
+static BOOL
+egfx_macos_host_shortcut (NSString *character, unsigned short key_code,
+                          NSEventModifierFlags mod, BOOL application_shortcuts)
+{
+	BOOL cmd = (mod & NSEventModifierFlagCommand) != 0;
+	BOOL opt = (mod & NSEventModifierFlagOption) != 0;
+	BOOL ctrl = (mod & NSEventModifierFlagControl) != 0;
+	BOOL shift = (mod & NSEventModifierFlagShift) != 0;
+	NSString *ch = [character lowercaseString];
+	BOOL forward = NO;
+
+	if (cmd && !opt && !ctrl) {
+		BOOL arrow = key_code >= 123 && key_code <= 126;
+		forward = (!shift && arrow)
+			|| [ch isEqualToString:@"w"]
+			|| [ch isEqualToString:@"t"]
+			|| [ch isEqualToString:@"l"];
+		if (application_shortcuts) {
+			/* Noema owns brackets, completion digits, find, reference,
+			   formatting, export and zoom. Window commands go to Emacs. */
+			forward |= [ch isEqualToString:@"q"] || [ch isEqualToString:@"o"];
+		} else if (ch.length == 1) {
+			forward |= [@"0123456789bdfgpr[]{}=+-「」【】［］〔〕"
+				rangeOfString:ch].location != NSNotFound;
+		}
+	} else if (!application_shortcuts && cmd && opt && !ctrl && !shift) {
+		forward = [ch isEqualToString:@"b"];
+	} else if (ctrl && !cmd && !opt) {
+		forward = !shift && [ch isEqualToString:@"x"];
+		if (!application_shortcuts)
+			forward |= key_code == 48
+				|| (!shift && [@[@"s", @"r"] containsObject:ch]);
+	} else if (!application_shortcuts && opt && !ctrl && !cmd && !shift) {
+		forward = [ch isEqualToString:@"x"];
+	}
+	return forward;
+}
+
 @implementation EgfxWKWebView
 
 - (BOOL)acceptsFirstResponder
@@ -1543,69 +1582,81 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 	BOOL has_opt = (mods & NSEventModifierFlagOption) != 0;
 	BOOL has_shift = (mods & NSEventModifierFlagShift) != 0;
 
-	/* Ctrl+g always escapes back to Emacs/terminal immediately, discarding active IME preedit. */
-	if (has_ctrl && !has_cmd && !has_opt) {
-		NSString *ch = [ev.charactersIgnoringModifiers lowercaseString];
-		if ([ch isEqualToString:@"g"]) {
-			if ([self egfxHasMarkedText]) {
-				NSResponder *fr = self.window ? self.window.firstResponder : nil;
-				if ([fr isKindOfClass:[NSView class]] && [(NSView *) fr inputContext])
-					[[(NSView *) fr inputContext] discardMarkedText];
-				else if ([self inputContext])
-					[[self inputContext] discardMarkedText];
-			}
-			[self evaluateJavaScript:[NSString stringWithUTF8String:egfx_wv_escape_active_js(false)]
-			       completionHandler:nil];
-			if ([self egfxInStandaloneHost]) {
-				[(id) self.window.delegate egfxHostReturnFocus];
-			} else {
-				if (self.owner)
-					self.owner->allow_web_focus = false;
-				egfx_macos_restore_emacs_focus(self);
-			}
-			return YES;
+	NSString *ch = [ev.charactersIgnoringModifiers lowercaseString];
+	BOOL quit = has_ctrl && !has_cmd && !has_opt && [ch isEqualToString:@"g"];
+	BOOL return_to_emacs = ![self egfxInStandaloneHost] && has_cmd
+		&& !has_ctrl && !has_opt && !has_shift && [ch isEqualToString:@"."];
+	/* Embedded Emacs uses Cmd+. to leave WebKit. Ctrl+g also works in the standalone host. */
+	if (quit || return_to_emacs) {
+		if ([self egfxHasMarkedText]) {
+			NSResponder *fr = self.window ? self.window.firstResponder : nil;
+			if ([fr isKindOfClass:[NSView class]] && [(NSView *) fr inputContext])
+				[[(NSView *) fr inputContext] discardMarkedText];
+			else if ([self inputContext])
+				[[self inputContext] discardMarkedText];
 		}
+		[self evaluateJavaScript:[NSString stringWithUTF8String:egfx_wv_escape_active_js(false)]
+		       completionHandler:nil];
+		if ([self egfxInStandaloneHost]) {
+			[(id) self.window.delegate egfxHostReturnFocus];
+		} else {
+			if (self.owner)
+				self.owner->allow_web_focus = false;
+			egfx_macos_restore_emacs_focus(self);
+		}
+		return YES;
 	}
 
-	/* Unmodified Esc escapes back to Emacs/terminal unless IME is composing text. */
-	if (ev.keyCode == 53 && !has_cmd && !has_ctrl && !has_opt && !has_shift) {
-		if (![self egfxHasMarkedText]) {
-			if ([self egfxInStandaloneHost]) {
-				NSWindow *hostWin = self.window;
-				[self evaluateJavaScript:
-				 @"(function(){var a=document.activeElement;"
-				  "var ed=!!(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.tagName==='SELECT'||a.isContentEditable));"
-				  "var dlg=!!document.querySelector('dialog[open],[role=\"dialog\"][aria-modal=\"true\"]');"
-				  "if(window.__egfxBridge&&window.__egfxBridge.escapeActive)window.__egfxBridge.escapeActive(true);"
-				  "else if(ed&&a.blur)a.blur();"
-				  "return (ed||dlg)?'1':'0';})()"
-				       completionHandler:^(id res, NSError *err) {
-					(void) err;
-					if (![res isKindOfClass:[NSString class]]
-					    || ![(NSString *) res isEqualToString:@"1"]) {
-						if (hostWin && hostWin.delegate
-						    && [hostWin.delegate respondsToSelector:@selector(egfxHostReturnFocus)]) {
-							[(id) hostWin.delegate egfxHostReturnFocus];
-						}
-					}
-				}];
-			} else {
-				if (self.owner)
-					self.owner->allow_web_focus = false;
-				[self evaluateJavaScript:[NSString stringWithUTF8String:egfx_wv_escape_active_js(true)]
-				       completionHandler:nil];
-				egfx_macos_restore_emacs_focus(self);
+	/* A page embedded in Emacs receives Escape as a real WebKit key event. */
+	if ([self egfxInStandaloneHost] && ev.keyCode == 53
+	    && !has_cmd && !has_ctrl && !has_opt && !has_shift
+	    && ![self egfxHasMarkedText]) {
+		NSWindow *hostWin = self.window;
+		[self evaluateJavaScript:
+		 @"(function(){var a=document.activeElement;"
+		  "var ed=!!(a&&(a.tagName==='INPUT'||a.tagName==='TEXTAREA'||a.tagName==='SELECT'||a.isContentEditable));"
+		  "var dlg=!!document.querySelector('dialog[open],[role=\"dialog\"][aria-modal=\"true\"]');"
+		  "if(window.__egfxBridge&&window.__egfxBridge.escapeActive)window.__egfxBridge.escapeActive(true);"
+		  "else if(ed&&a.blur)a.blur();"
+		  "return (ed||dlg)?'1':'0';})()"
+		       completionHandler:^(id res, NSError *err) {
+			(void) err;
+			if (![res isKindOfClass:[NSString class]]
+			    || ![(NSString *) res isEqualToString:@"1"]) {
+				if (hostWin && hostWin.delegate
+				    && [hostWin.delegate respondsToSelector:@selector(egfxHostReturnFocus)]) {
+					[(id) hostWin.delegate egfxHostReturnFocus];
+				}
 			}
-			return YES;
-		}
+		}];
+		return YES;
 	}
 	return NO;
+}
+
+- (BOOL)egfxForwardHostKey:(NSEvent *)ev
+{
+	if ([self egfxInStandaloneHost] || [self egfxInExternalFullscreen]
+	    || [self egfxHasMarkedText])
+		return NO;
+	if (!egfx_macos_host_shortcut(ev.charactersIgnoringModifiers, ev.keyCode,
+	                              ev.modifierFlags, self.applicationShortcuts))
+		return NO;
+
+	NSWindow *win = self.window;
+	if (self.owner)
+		self.owner->allow_web_focus = false;
+	egfx_macos_restore_emacs_focus(self);
+	if (!win.firstResponder || [self egfxIsFocusedInWindow])
+		return NO;
+	[NSApp postEvent:ev atStart:YES];
+	return YES;
 }
 
 - (BOOL)performKeyEquivalent:(NSEvent *)ev
 {
 	if (ev.type == NSEventTypeKeyDown && [self egfxIsFocusedInWindow]) {
-		if ([self egfxHandleEscapeKey:ev])
+		if ([self egfxHandleEscapeKey:ev] || [self egfxForwardHostKey:ev])
 			return YES;
 
 		NSEventModifierFlags mods = ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
@@ -1613,6 +1664,13 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 		BOOL has_ctrl = (mods & NSEventModifierFlagControl) != 0;
 		BOOL has_opt = (mods & NSEventModifierFlagOption) != 0;
 		BOOL has_shift = (mods & NSEventModifierFlagShift) != 0;
+
+		/* Keep document shortcuts on WebKit's DOM event path. */
+		NSString *character = [ev.charactersIgnoringModifiers lowercaseString];
+		if (self.applicationShortcuts && has_cmd && !has_ctrl && !has_opt
+		    && (has_shift || !([character isEqualToString:@"c"]
+		                       || [character isEqualToString:@"v"])))
+			return [super performKeyEquivalent:ev];
 
 		/* Route standard macOS editing chords natively to WKContentView
 		   even though Emacs owns the top-level macOS menu bar. */
@@ -1681,33 +1739,6 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 				}
 			}
 
-			/* Route macOS browser chrome chords (Cmd+L/R/F/T/W/B/[/]/{/}/+/-/0/1..9)
-			   back to Emacs so they work seamlessly even inside web inputs. */
-			BOOL is_digit = (ch.length == 1 && [ch characterAtIndex:0] >= '1'
-			                 && [ch characterAtIndex:0] <= '9');
-			if (![self egfxInStandaloneHost]
-			    && ![self egfxInExternalFullscreen]
-			    && ![self egfxHasMarkedText]
-			    && (is_digit
-			        || [ch isEqualToString:@"l"]
-			        || [ch isEqualToString:@"r"]
-			        || [ch isEqualToString:@"f"]
-			        || [ch isEqualToString:@"t"]
-			        || [ch isEqualToString:@"w"]
-			        || [ch isEqualToString:@"b"]
-			        || [ch isEqualToString:@"["]
-			        || [ch isEqualToString:@"]"]
-			        || [ch isEqualToString:@"{"]
-			        || [ch isEqualToString:@"}"]
-			        || [ch isEqualToString:@"="]
-			        || [ch isEqualToString:@"+"]
-			        || [ch isEqualToString:@"-"]
-			        || [ch isEqualToString:@"0"])) {
-				if (self.owner)
-					self.owner->allow_web_focus = false;
-				egfx_macos_restore_emacs_focus(self);
-				return NO;
-			}
 		}
 	}
 	return [super performKeyEquivalent:ev];
@@ -1715,38 +1746,16 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 
 - (void)keyDown:(NSEvent *)ev
 {
-	if ([self egfxHandleEscapeKey:ev])
+	if ([self egfxHandleEscapeKey:ev]
+	    || ([self egfxIsFocusedInWindow] && [self egfxForwardHostKey:ev]))
 		return;
-	/* Forward core Emacs chords (C-x, M-x, C-TAB / C-S-TAB) cleanly to Emacs
-	   without interfering with macOS text-editing Ctrl/Option bindings or IME. */
-	if ([self egfxIsFocusedInWindow] && ![self egfxInExternalFullscreen]
-	    && ![self egfxHasMarkedText]) {
-		NSEventModifierFlags mods = ev.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
-		BOOL has_cmd = (mods & NSEventModifierFlagCommand) != 0;
-		BOOL has_ctrl = (mods & NSEventModifierFlagControl) != 0;
-		BOOL has_opt = (mods & NSEventModifierFlagOption) != 0;
-		BOOL has_shift = (mods & NSEventModifierFlagShift) != 0;
-		/* Unmodified F12 toggles native Web Inspector even when page has focus. */
-		if (ev.keyCode == 111 && !has_cmd && !has_ctrl && !has_opt && !has_shift
-		    && self.owner) {
-			egfx_wv_open_devtools(self.owner, false);
-			return;
-		}
-		NSString *ch = [ev.charactersIgnoringModifiers lowercaseString];
-		BOOL emacs_chord =
-			(!has_cmd && has_ctrl && !has_opt && ([ch isEqualToString:@"x"] || ev.keyCode == 48))
-			|| (!has_cmd && !has_ctrl && has_opt && [ch isEqualToString:@"x"]);
-		if (emacs_chord) {
-			NSWindow *win = self.window;
-			if (self.owner)
-				self.owner->allow_web_focus = false;
-			egfx_macos_restore_emacs_focus(self);
-			if (win && win.firstResponder && win.firstResponder != self
-			    && [win.firstResponder respondsToSelector:@selector(keyDown:)]) {
-				[win.firstResponder keyDown:ev];
-				return;
-			}
-		}
+	NSEventModifierFlags flags = NSEventModifierFlagCommand | NSEventModifierFlagControl
+		| NSEventModifierFlagOption | NSEventModifierFlagShift;
+	if (ev.keyCode == 111 && !(ev.modifierFlags & flags)
+	    && [self egfxIsFocusedInWindow] && ![self egfxInExternalFullscreen]
+	    && ![self egfxHasMarkedText] && self.owner) {
+		egfx_wv_open_devtools(self.owner, false);
+		return;
 	}
 	[super keyDown:ev];
 }
@@ -1754,20 +1763,12 @@ egfx_wv_sync_focus_state (egfx_wv_t *wv)
 - (void)cancelOperation:(id)sender
 {
 	(void) sender;
-	if ([self egfxIsFocusedInWindow] && ![self egfxInExternalFullscreen]
-	    && ![self egfxHasMarkedText]) {
-		if ([self egfxInStandaloneHost]) {
-			[(id) self.window.delegate egfxHostReturnFocus];
-			return;
-		}
-		if (self.owner)
-			self.owner->allow_web_focus = false;
-		[self evaluateJavaScript:[NSString stringWithUTF8String:egfx_wv_escape_active_js(true)]
-		       completionHandler:nil];
-		egfx_macos_restore_emacs_focus(self);
-		return;
+	if ([self egfxInStandaloneHost] && [self egfxIsFocusedInWindow]
+	    && ![self egfxInExternalFullscreen] && ![self egfxHasMarkedText]) {
+		[(id) self.window.delegate egfxHostReturnFocus];
 	}
-	[super cancelOperation:sender];
+	/* WKWebView can ask for the default Escape command after DOM dispatch.
+	   It has no superclass implementation of cancelOperation:. */
 }
 
 @end
@@ -2633,8 +2634,8 @@ const char *
 egfx_wv_capabilities (void)
 {
 	if (@available(macOS 14.0, *))
-		return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,export-cookies,delete-profile-store,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel";
-	return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,export-cookies,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel";
+		return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,export-cookies,delete-profile-store,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel,application-shortcuts";
+	return "web-message,downloads,file-chooser,load-error,auth,permission,js-dialog,audio,mute,counted-find,ephemeral,content-blocker,clear-data,clear-site-data,cookies,get-cookies,export-cookies,user-agent,proxy,user-scripts,color-scheme,print,pdf,screenshot,devtools,scroll-wheel,application-shortcuts";
 }
 
 static NSSet<NSString *> *
@@ -2815,6 +2816,7 @@ egfx_wv_create (const egfx_raw_window_handle_t *raw,
 
 		EgfxWKWebView *view = [[EgfxWKWebView alloc] initWithFrame:bounds configuration:cfg];
 		view.owner = wv;
+		view.applicationShortcuts = cfg_in && cfg_in->application_shortcuts;
 		view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 		view.allowsMagnification = YES;
 		view.allowsBackForwardNavigationGestures = YES;
@@ -3324,6 +3326,15 @@ egfx_wv_focus (egfx_wv_t *wv, bool focus_web)
 		egfx_wv_sync_focus_state(wv);
 		return true;
 	}
+}
+
+bool
+egfx_wv_set_application_shortcuts (egfx_wv_t *wv, bool enabled)
+{
+	if (!wv || wv->destroyed || !wv->webview)
+		return false;
+	wv->webview.applicationShortcuts = enabled;
+	return true;
 }
 
 bool

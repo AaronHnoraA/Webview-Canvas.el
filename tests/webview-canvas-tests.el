@@ -11,6 +11,11 @@
     (should (plist-get result :registered))
     (should (string-prefix-p webview-canvas--root (plist-get result :path)))))
 
+(ert-deftest webview-canvas-rejects-a-loaded-stock-provider-on-macos ()
+  (cl-letf (((symbol-function 'egfx-browser--native-available-p) (lambda () t))
+            ((symbol-function 'egfx-browser--native-capabilities) (lambda () "web-message")))
+    (should-error (webview-canvas--macos-module-file) :type 'user-error)))
+
 (ert-deftest webview-canvas-dispatches-only-registered-page-messages ()
   (let* (replies value
          (session (make-webview-canvas-session

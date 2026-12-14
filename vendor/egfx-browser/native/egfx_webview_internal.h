@@ -39,6 +39,7 @@ typedef struct {
 	const char *color_scheme_overrides;
 	bool        emacs_file_chooser;
 	bool        ephemeral;
+	bool        application_shortcuts;
 } egfx_wv_config_t;
 
 typedef struct {
@@ -133,6 +134,9 @@ bool        egfx_wv_find_clear (egfx_wv_t *wv);
 
 bool        egfx_wv_focus (egfx_wv_t *wv, bool focus_web);
 bool        egfx_wv_is_focused (egfx_wv_t *wv);
+#ifdef __APPLE__
+bool        egfx_wv_set_application_shortcuts (egfx_wv_t *wv, bool enabled);
+#endif
 
 char       *egfx_wv_copy_url (egfx_wv_t *wv);
 char       *egfx_wv_copy_title (egfx_wv_t *wv);

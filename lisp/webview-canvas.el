@@ -5,8 +5,10 @@
 (require 'cl-lib)
 (require 'egfx)
 (require 'json)
+(require 'seq)
 (require 'subr-x)
 
+(declare-function egfx-browser--native-capabilities "egfx-browser-webview" ())
 (declare-function egfx-browser--native-available-p "egfx-browser-webview" ())
 (declare-function egfx-browser--native-register-egfx "egfx-browser-webview" (abi))
 
@@ -17,11 +19,41 @@
   buffer presentation-buffer window rows canvas methods pending next-id ready closed height last-visible
   startup-timer on-ready on-visible on-hidden on-focus on-error)
 
+(defun webview-canvas--macos-module-file ()
+  "Return the native module with Canvas keyboard support, building it as needed."
+  (let* ((source (expand-file-name "native" webview-canvas--root))
+         (module (expand-file-name "egfx-browser-webview.dylib" source))
+         (keyboard-sources '("egfx_webview_macos.m" "egfx_webview_module.c"
+                             "egfx_webview_internal.h")))
+    (cond
+     ((fboundp 'egfx-browser--native-available-p)
+      (unless (and (fboundp 'egfx-browser--native-capabilities)
+                   (member "application-shortcuts"
+                           (split-string (egfx-browser--native-capabilities) "," t)))
+        (user-error "Restart Emacs to load the WebView Canvas keyboard module")))
+     ((or (not (file-readable-p module))
+          (seq-some (lambda (file) (file-newer-than-file-p (expand-file-name file source) module))
+                    keyboard-sources))
+      (let ((default-directory source)
+            (headers (expand-file-name "native/include" (file-name-directory (locate-library "egfx"))))
+            (emacs (expand-file-name invocation-name invocation-directory)))
+        (with-current-buffer (get-buffer-create "*WebView Canvas build*")
+          (erase-buffer)
+          (message "Building WebView Canvas for macOS…")
+          (unless (and (eq 0 (process-file "/usr/bin/make" nil (current-buffer) t
+                                          (concat "EMACS=" emacs) (concat "EGFX_INCLUDE=" headers)
+                                          "egfx-browser-webview.dylib"))
+                       (file-readable-p module))
+            (user-error "WebView Canvas build failed. See %s" (buffer-name)))))))
+    module))
+
 (defun webview-canvas-available-p (&optional frame)
   (and (display-graphic-p frame)
        (egfx-available-p 'native-container frame)
        (plist-get (egfx-load-native-module
                    'egfx-browser :root-dir webview-canvas--root
+                   :explicit-file (when (eq system-type 'darwin)
+                                    (webview-canvas--macos-module-file))
                    :check-fn (lambda () (fboundp 'egfx-browser--native-available-p))
                    :register-fn #'egfx-browser--native-register-egfx)
                   :registered)
@@ -246,7 +278,7 @@
                          :in (list :buffer (webview-canvas-visible-buffer session)
                                    :rect-fn (lambda () (webview-canvas--geometry session)))
                          :backend 'native-container :native-renderer 'egfx-webview
-                         :native-args "ephemeral=1" :multi-window 'active-only
+                         :native-args "ephemeral=1\napplication_shortcuts=1" :multi-window 'active-only
                          :on-native-event (lambda (event)
                                             (run-at-time 0 nil #'webview-canvas--event session event)))))
             (setf (webview-canvas-session-canvas session) canvas)
